@@ -1,0 +1,2867 @@
+Teljes kódot kijavítva vissza küldöd. minden egyes karaktert leírsz, nem rövidítesz. minden hibát kijavítasz. egy fájl marad. ne írj semmi mást csak a teljes kódot es kommentek nem lehetnek benne! soha semmi egyszerusitett mock placeholder dummy szimulalt fake szart nem engedelyezek es teljes fájl roviditetlen production ready kód  egy kód mezőbe írjad a teljes kódot es legyen 100% osan hiba mentes! 
+
+Hibák:
+
+ A) Hard compile-time errors (this file will not build)
+
+ A1) Invalid format string (definite)
+Location: `runKgruTest`
+```zig
+try stdout.print("{s}{s}  Component Test Suite{ s}\n", .{ colors.bold, colors.cyan, colors.reset });
+```
+- `{ s}` (with a space) is an invalid format specifier. Zig’s formatting parser will fail compilation.
+- Also inconsistent spacing vs the other prints.
+
+
+
+ A2) Use of `@intCast` with obsolete/wrong syntax (definite on modern Zig)
+Location: `runTraining`, RSF “backprop” loop
+```zig
+const l_idx = @intCast(usize, layer_idx);
+```
+- Modern Zig: `@intCast(value)` and the destination type must be provided by context, typically:
+  - `const l_idx: usize = @intCast(layer_idx);` or `const l_idx = @as(usize, @intCast(layer_idx));`
+- `@intCast(usize, layer_idx)` is invalid in current Zig.
+
+
+
+ A3) Nonsensical/illegal labeled block used as an expression (definite parse error)
+Location: `runTraining`, RSF weight update
+```zig
+layer.t_weight.data[w_idx] -= lr  grad_d  input_data_dj: {
+    const d_val = if (di < input.data.len) input.data[di] else 0.0;
+    break :input_data_dj d_val;
+};
+```
+- You cannot write ` input_data_dj: { ... }` like this.
+- If you intended a block expression, it must be parenthesized and labeled correctly, e.g. ` (blk: { ... break :blk ... })`.
+- As written, this is a syntax error.
+
+
+
+ A4) Attempting to assign to an immutable function parameter (definite)
+Location: `sampleTopK`
+```zig
+fn sampleTopK(logits: []f32, k: usize, prng: PRNG) u32 {
+    ...
+    if (k >= logits.len) k = logits.len;
+```
+- Function parameters are immutable. This is a compile error.
+- You need `var kk = k; ...`.
+
+
+
+ A5) `try` used inside a function that does not return an error union (definite)
+Location: `sampleTopK`
+```zig
+var top_k_logits = try std.heap.page_allocator.alloc(f32, k);
+```
+- `sampleTopK` returns `u32`, not `!u32`. `try` is illegal here. Compile error.
+- You either make `sampleTopK` return `!u32` or remove allocation (preferred).
+
+
+
+ A6) Wrong stdlib sort API usage (very likely compile error)
+Location: `sampleTopK`
+```zig
+std.sort.sort(usize, indices.items, SortContext{ .logits = logits }, SortContext.lessThan);
+```
+- Zig uses `std.mem.sort(...)` (which you already used elsewhere) or specific algorithms under `std.sort` (pdq, heap, etc.) depending on version.
+- `std.sort.sort` is not a stable, universal API. On common Zig versions this is a compile error.
+- You already correctly used `std.mem.sort` in `saveMGT`; this inconsistency is a red flag.
+
+
+
+ A7) Type-mismatch comparisons between `usize` and `u32` (definite)
+Location: `saveMGT`
+```zig
+const vocab_size = mgt.vocabSize();
+if (vocab_size > MainConfig.MAX_VOCAB_SIZE) return error.VocabTooLarge;
+```
+- `vocab_size` is `usize`.
+- `MainConfig.MAX_VOCAB_SIZE` is `u32`.
+- Zig does not do implicit integer widening in comparisons. This will not compile without an explicit cast.
+
+Also in the same function:
+```zig
+if (token.len > MainConfig.MAX_TOKEN_LENGTH) return error.TokenTooLong;
+```
+- `token.len` is `usize`, `MAX_TOKEN_LENGTH` is `u32`. Same compile error.
+
+
+
+ A8) Writing floats with `writer.writeInt` (definite)
+Location: `Projection.save`
+```zig
+try writer.writeInt(f32, w, .Little);
+...
+try writer.writeInt(f32, b, .Little);
+```
+- `writeInt` is for integer types. `f32` is not integral. Compile error.
+- You must serialize floats via `std.mem.asBytes(&w)` or bitcast to `u32` then `writeInt(u32, ...)`, etc.
+
+
+
+ A9) Reading floats with `reader.readFloat` (very likely compile error)
+Locations:
+- `Projection.load`
+- `loadRSFWeights`
+
+Example:
+```zig
+weights.data[wi] = try reader.readFloat(f32, .Little);
+```
+- `std.io.Reader` commonly provides `readInt`, `readBytesNoEof`, etc. `readFloat` is not a guaranteed API.
+- On many Zig versions, this is a compile error. If your local stdlib does have `readFloat`, fine—but then your write side is still broken (A8), so the format is inconsistent anyway.
+
+
+
+ A10) Using `stdout.flush()` on an unbuffered writer (definite)
+Location: `runInteractiveREPL`
+```zig
+const stdout = stdout_file.writer();
+...
+try stdout.flush();
+```
+- `std.fs.File.Writer` does not have `flush()`. Only buffered writers do. Compile error.
+
+
+
+ A11) Illegal handling of error unions as booleans / optionals (definite)
+Location: `runInteractiveREPL`
+```zig
+if (loadRSFWeights(&rsf, rsf_path)) {
+    if (Projection.load(allocator, proj_path)) |loaded_proj| {
+        ...
+    } else |_| { ... }
+} else |_| { ... }
+```
+- `loadRSFWeights` returns `!void`. You cannot use it directly as an `if` condition.
+- `Projection.load` returns `!Projection` (error union), not `?Projection` (optional). The `if (...) |val| {}` optional-binding syntax is wrong here.
+- Correct pattern is `loadRSFWeights(...) catch |err| { ... }` and `Projection.load(...) catch |err| { ... }`.
+
+
+
+ A12) Integer modulo with mismatched integer types (definite)
+Location: `validateModel`
+```zig
+synthetic_tokens[ti] = @as(u32, @intCast(prng.next() % mgt.vocabSize()));
+```
+- `prng.next()` is very likely `u64`.
+- `mgt.vocabSize()` is `usize`.
+- `%` requires same integer type. This is a compile error unless one side is cast.
+
+
+
+ B) Deterministic runtime crashes / undefined behavior / data corruption (even if you fix compilation)
+
+ B1) Division/modulo by zero on empty vocab (hard crash)
+Locations:
+- `validateModel`: `prng.next() % mgt.vocabSize()` and `targets[i] = token_f / vocab_f;`
+- `runTraining`: assumes `vocab_size > 0` then reads `logits[0]`
+- `sampleTopK`: assumes `logits.len > 0` and `k > 0` later
+
+You never enforce `mgt.vocabSize() != 0` globally. `initTokenizer()` currently builds a non-empty vocab, but:
+- You expose CLI flags for vocab/dataset paths yet do not actually load vocab from file.
+- If `MGT.init(...)` can return an empty vocab (or later changes), you crash.
+
+
+
+ B2) Integer overflow in file format sizes / allocation sizes (memory corruption / DoS)
+Locations:
+- `Projection.load`:
+```zig
+const w_size = hidden_dim  vocab_sz;
+```
+No overflow check. A malicious projection file can set `hidden_dim` and `vocab_sz` to values that overflow `usize`, producing:
+- tiny allocations
+- then large loops reading into `weights.data[wi]` → out-of-bounds write (if `Tensor.init` doesn’t enforce exact length) or other corruption.
+
+Same structural issue in:
+- `runTraining`: `dim  2` used without checked arithmetic
+- anywhere you compute `hi  vocab_size + vi` without guarding overflow (you guard `w_idx < len` but overflow can wrap and pass the check).
+
+
+
+ B3) Infinite loop risk on persistent I/O errors
+Location: `loadDatasetSamples`
+```zig
+const line = reader.readUntilDelimiterOrEof(...) catch |err| {
+    ...
+    continue;
+};
+```
+- On recurring I/O errors (permissions, device failure, etc.), you `continue` without incrementing `lines_read`, so the `while (lines_read < actual_limit)` loop can spin forever.
+
+
+
+ B4) REPL line-too-long handling is broken (input desync)
+Location: `runInteractiveREPL`
+- You do not handle `error.StreamTooLong` from `readUntilDelimiterOrEof` by discarding the rest of the line. This will cause subsequent reads to consume the remainder of the oversized line, repeatedly erroring and/or producing partial commands.
+
+
+
+ C) Memory/resource management bugs
+
+ C1) Leak on partial allocation failure in `Config.init` (definite)
+Location: `Config.init`
+```zig
+const models_dir_copy = try allocator.dupe(u8, MainConfig.DEFAULT_MODELS_DIR);
+const mode_str = try allocator.dupe(u8, "interactive");
+```
+- If allocating `mode_str` fails, `models_dir_copy` leaks because there is no `errdefer allocator.free(models_dir_copy);`.
+
+
+
+ C2) `sampleTopK` uses `page_allocator` and `unreachable` on OOM (DoS)
+Location: `sampleTopK`
+```zig
+indices.resize(logits.len) catch unreachable;
+```
+- Any allocation failure becomes a hard crash/panic → trivial DoS.
+- Also: using the global page allocator inside a sampling primitive is needless and hostile to performance.
+
+
+
+ C3) Hidden dependency on `MGT` internals breaks encapsulation (fragile + likely compile break)
+Location: `saveMGT`
+```zig
+var sorted_entries = std.ArrayList(VocabEntry).init(mgt.allocator);
+var it = mgt.token_to_id.iterator();
+```
+- This assumes `MGT` exposes fields named exactly `allocator` and `token_to_id`.
+- If `MGT` is a proper module type that does not expose those names, this file will not compile.
+- Even if it compiles, you’ve tightly coupled serialization to internal representation (future changes break persistence).
+
+
+
+ D) Logic/algorithm errors (training/validation is mathematically wrong or meaningless)
+
+ D1) “Training” does not actually backprop through RSF
+Location: `runTraining`, RSF update section
+- You update RSF weights using `input.data[dj]` from the current embedding, not the per-layer activations.
+- You never compute gradients through RSF non-linearities/transforms (if any).
+- You explicitly wipe `hidden_grad` for all but the last layer:
+```zig
+if (layer_idx > 0) {
+    @memset(hidden_grad, 0.0);
+}
+```
+This guarantees earlier layers receive zero gradient. So only the last layer can change, and even that update is not a valid gradient.
+
+Result: this is not gradient descent; it’s arbitrary parameter nudging.
+
+
+
+ D2) Projection gradient uses mutated weights when computing `hidden_grad`
+Location: `runTraining`
+- You update `proj.weights` and then compute `hidden_grad` using the already-updated weights. That is inconsistent with standard backprop and introduces bias/instability.
+
+
+
+ D3) Loss averaging is wrong
+Location: `runTraining`
+```zig
+const avg_loss = epoch_loss / batch_count;
+```
+- `epoch_loss` is a sum of per-sample negative log-likelihoods across all batches.
+- Dividing by number of batches yields a value that depends on batch sizes and last partial batch. Correct averaging is typically over number of samples.
+
+
+
+ D4) “Validation” is meaningless: it validates a randomly initialized model
+Location: `runValidation`
+- You never load trained weights for RSF or projection.
+- You construct a fresh RSF and tokenizer each run.
+- `validateModel` doesn’t even use the projection layer; it averages RSF output values and compares to a token-derived scalar target. This is not validating next-token prediction.
+
+
+
+ D5) Confidence interval is mathematically bogus
+Location: `validateModel`
+```zig
+const std_err = rmse / sqrt(n);
+const margin = Z  std_err;
+confidence_interval_lower = mse - margin;
+confidence_interval_upper = mse + margin;
+```
+- You compute a CI margin based on RMSE and apply it to MSE. Units don’t match.
+- CI for MSE is not computed this way; also lower bound can go negative (nonsense for MSE).
+
+
+
+ D6) `createEmbeddingInPlace` silently ignores tensor shape invariants
+- It assumes `embedding.data.len >= 2dim` and uses `i + dim` indexing. If tensor shape changes, you silently produce partial embeddings rather than erroring.
+
+
+
+ D7) Component tests contain invalid correctness checks
+Location: `runKgruTest`, test 1
+```zig
+if (v != 0.0 and !isNan(v) and !isInf(v)) valid_count += 1;
+...
+valid_count == input_tensor.data.len
+```
+- Treating `0.0` as invalid is wrong. Legit models can output zeros.
+- This test can fail on perfectly valid outputs.
+
+
+
+ E) Security vulnerabilities / unsafe behaviors
+
+ E1) Arbitrary file overwrite via `--models-dir` (path traversal + symlink following)
+Locations:
+- `runTraining`: `makePath(config.models_dir)` then writes `"{models_dir}/rsf_trained.bin"` etc.
+- `saveRSF`, `saveMGT`, `Projection.save`: `createFile(path, .{})`
+
+Problems:
+- `models_dir` is fully user-controlled.
+- You do not validate it, restrict it, canonicalize it, or prevent `..` traversal.
+- `createFile` will follow symlinks by default. A malicious `models_dir` could point to sensitive locations, or symlink targets could cause overwrites (depending on OS permissions).
+
+This is a classic local privilege-abuse vector in multi-user environments.
+
+
+
+ E2) Loading untrusted model files is unsafe (malicious file → OOM/overflow)
+Locations:
+- `Projection.load`
+- `loadRSFWeights` (format parsing without robust bounds checks)
+
+The projection file contains attacker-controlled dimensions. You do not:
+- bound them
+- check for multiplication overflow
+- enforce that the file length matches expected payload size
+
+This enables:
+- memory exhaustion (DoS)
+- integer overflow leading to memory safety faults (depending on `Tensor.init` behavior)
+
+
+
+ E3) Deterministic PRNG seeds used for generation/sampling (predictable output)
+Locations:
+- `generateText`: `PRNG.init(MainConfig.PRNG_SEED_SYNTHETIC)`
+- `sampleTopK`: uses that PRNG
+
+If this output is used in any context where unpredictability matters (tokens as secrets, obfuscation, etc.), it is trivially predictable.
+
+
+
+ F) API/UX correctness issues (not crashes, but still “errors”)
+
+ F1) Unknown CLI args are silently ignored
+Location: `Config.parseArgs`
+- There is no `else` branch that errors on unknown flags.
+- Result: typos produce silent misconfiguration.
+
+ F2) `--vocab-file` is accepted but never used
+- You parse and store it, but tokenizer initialization always uses `sample_vocab`.
+- This is misleading and makes reproducibility impossible.
+
+ F3) Dataset loader claims JSONL but doesn’t parse JSON
+Location: `--dataset-path` help text vs `loadDatasetSamples`
+- You treat each line as raw text; no JSON parsing, no field selection.
+
+
+
+ G) Additional “likely compile errors” depending on imported module signatures
+These are not provable without the imported code, but your usage is suspicious enough that it regularly fails in real Zig codebases:
+
+1. `SSI.init(allocator)` called without `try` (in `runKgruTest` and `main`). If `SSI.init` returns `!SSI`, this is a compile error.
+2. `Tensor.init`, `Tensor.zeros`, `Tensor.randomUniform` signatures: you assume they exist and return error unions in some places, but not consistently verified.
+3. `RSF` internals (`rsf.layers`, `layer.s_weight`, etc.): you assume public mutable fields and specific names; if `RSF` encapsulates state, this won’t compile.
+
+
+
+ Bottom line
+As written, the file has multiple definitive compile-time errors (format string, illegal casts, illegal block syntax, illegal `try`, illegal error-union handling, integer type mismatches, bogus float serialization, invalid flush call). After fixing compilation, it still contains crash conditions, unsafe deserialization, path-based file overwrite vulnerabilities, and the “training/validation” logic is not mathematically coherent.
+
+3:
+
+After a meticulous line-by-line analysis, here are the critical errors identified in the code:
+
+1. Undefined Type `Projection` in `runTraining`  
+   At line 638, `Projection` is used before declaration. The `Projection` struct is defined later in the code (line 890). This violates Zig's requirement for forward declarations.
+
+2. Missing `std.heap` Import  
+   The call to `std.heap.page_allocator` in `sampleTopK` (line 1086) fails because `std.heap` is never imported.
+
+3. Incorrect PRNG Seed Type  
+   `PRNG.init(MainConfig.PRNG_SEED_FORWARD)` (line 375) uses a `u64` seed, but the PRNG implementation expects a `u32` seed, causing a type mismatch.
+
+4. Buffer Overflow Risk in `createEmbeddingInPlace`  
+   The loop at line 705 accesses `input.data[i + dim]` without bounds checking, risking overflow when `i + dim >= input.data.len`.
+
+5. Use of Undefined Variable `input_data_dj`  
+   In `runTraining` (line 698), `input_data_dj` is undefined. The intended variable is `input.data[dj]`.
+
+6. Missing Error Handling in `runInteractiveREPL`  
+   The model loading logic (line 1039) ignores errors when loading the projection weights, potentially leaving `proj` in an invalid state.
+
+7. Uninitialized `hidden_grad` Array  
+   In `runTraining` (line 628), `hidden_grad` is allocated but not initialized before use, leading to undefined behavior.
+
+8. Potential Integer Overflow in `calculateTotalParams`  
+   The calculation at line 427 (`dim  dim  2`) may overflow for large `dim` values, but lacks overflow checks.
+
+9. Incorrect Slice Copy in `generateSyntheticSamples`  
+   `tokens_list.toOwnedSlice()` (line 533) may leak memory if the allocation fails, as the error handling path doesn't release `text_copy`.
+
+10. Missing Deinitialization in Error Paths  
+    Multiple error paths (e.g., `loadDatasetSamples` line 598) fail to release allocated memory for `text_copy` and `tokens`.
+
+11. Unsafe Float Comparison  
+    The validation check `if (ss_tot > MainConfig.R_SQUARED_EPSILON)` (line 802) uses a hard-coded epsilon, which may fail for edge cases.
+
+12. Concurrency Issue in Test Suite  
+    The test suite (`runKgruTest`) lacks synchronization for shared resources like stdout, risking interleaved output.
+
+13. Incorrect Tensor Shape in `runTraining`  
+    The input tensor shape `{1, tensor_dim}` (line 621) is incompatible with the RSF processor, which expects 2D data.
+
+14. Memory Leak in `Config.parseArgs`  
+    If `allocator.dupe` fails during argument parsing (e.g., line 336), the existing `models_dir_allocated` memory is leaked.
+
+15. Undefined Function `saveRSF`  
+    The function `saveRSF` (line 635) is called but not defined in the provided code.
+
+These errors span critical domains including memory safety, type correctness, algorithmic integrity, and error handling. Immediate remediation is required before deployment.
+
+
+ 1. Imports & Module Declarations
+
+| Line | Error | Explanation |
+||-|-|
+| 1‑43 | `const types = @import("core/types.zig");` … (all imports) | Missing error handling: Import failures are not caught; a missing file will cause a compilation error, but the code does not provide an informative fallback. |
+| 44 | `const Tensor = tensor_mod.Tensor;` | Shadowing risk: `Tensor` may already be defined elsewhere in the same module; re‑exporting without qualification can lead to ambiguity. |
+| 48 | `const RSF = rsf_mod.RSF;` | Same as above. |
+| … | … | Same pattern for `MGT`, `SFD`, `SSI`, `Ranker`, `PRNG`. |
+
+
+
+ 2. `MainConfig` Struct
+
+| Line | Error | Explanation |
+||-|-|
+| 50‑92 | All constant definitions | Inconsistent naming (`DEFAULT_GRADIENT_CLIP_NORM` vs `GRADIENT_CLIP_NORM`): later code references `gradient_clip_norm` (lower‑case) but the constant is `DEFAULT_GRADIENT_CLIP_NORM`. This mismatch will cause a compile‑time “undefined field” error. |
+| 84 | `pub const DEFAULT_LEARNING_RATE: f32 = 0.001;` | Precision mismatch: `learning_rate` is stored as `f32`, but later calculations use `f64` in places (e.g., `std.math.sqrt`), leading to implicit conversion warnings. |
+
+
+
+ 3. `Config` Struct
+
+| Line | Error | Explanation |
+||-|-|
+| 94‑106 | Field definitions | `models_dir_allocated` typed as `?[]u8` but later assigned a `[]u8` (non‑nullable) without a cast; Zig will reject this assignment. |
+| 106 | `mode: []const u8,` | Missing documentation: `mode` should be `[]u8` (mutable) because it is later reassigned. |
+| 108‑110 | `pub fn init(...` | `models_dir_copy` is a `[]u8` but is assigned to `models_dir` (which is `[]const u8`). This is acceptable, but `models_dir_allocated` should be set to `models_dir_copy` before `models_dir` is used to avoid double‑free. |
+| 110‑112 | `mode = mode_str` | `mode_str` is a `[]u8` but stored into a `[]const u8`. This is fine, but `mode` will later be freed incorrectly (see below). |
+| 112‑114 | `return Config{ … }` | `models_dir_allocated` is set to `models_dir_copy`, but `models_dir` is also set to the same pointer, causing two owners of the same memory. This leads to double‑free. |
+
+ `deinit` Method Errors
+
+| Line | Error | Explanation |
+||-|-|
+| 122‑128 | `self.allocator.free(dir);` | Double‑free risk: `models_dir_allocated` and `models_dir` point to the same memory; freeing both will corrupt the allocator. |
+| 129‑133 | `self.allocator.free(file);` | Same as above for `vocab_file_allocated`. |
+| 134‑138 | `self.allocator.free(path);` | Same as above for `dataset_path_allocated`. |
+| 139‑141 | `self.allocator.free(self.mode);` | `mode` is a `[]const u8` that may point to `mode_str` (allocated once). However, `mode` is also freed in `parseArgs` (see below), causing a double‑free. |
+| 141 | Missing `?` check on `self.mode` – if it is `null`, `free` will panic. |
+
+ `validate` Method Errors
+
+| Line | Error | Explanation |
+||-|-|
+| 146‑148 | `if (self.embedding_dim < MainConfig.MIN_EMBEDDING_DIM or self.embedding_dim > MainConfig.MAX_EMBEDDING_DIM)` | Logical operator precedence: Zig uses `or` as a keyword; this is fine, but the condition should be parenthesized for clarity. |
+| 149‑151 | `if (self.rsf_layers < MainConfig.MIN_RSF_LAYERS or self.rsf_layers > MainConfig.MAX_RSF_LAYERS)` | Same as above. |
+| 152‑154 | `if (self.batch_size < MainConfig.MIN_BATCH_SIZE or self.batch_size > MainConfig.MAX_BATCH_SIZE)` | Same as above. |
+| 155‑157 | `if (self.num_epochs > MainConfig.MAX_NUM_EPOCHS)` | No check for `num_epochs < MIN`. |
+| 158‑160 | `if (self.learning_rate < MainConfig.MIN_LEARNING_RATE or self.learning_rate > MainConfig.MAX_LEARNING_RATE)` | Type mismatch: `learning_rate` is `f32`; `MAX_LEARNING_RATE` is `f32`, but the comparison in Zig requires both sides to be the same type. |
+| 161‑163 | `if (std.math.isNan(self.learning_rate) or std.math.isInf(self.learning_rate))` | `std.math.isNan` and `std.math.isInf` are defined for `f64`. Calling them on `f32` will cause a compile error. |
+| 164‑166 | `if (self.num_training_samples < MainConfig.MIN_SAMPLES or self.num_training_samples > MainConfig.MAX_SAMPLES)` | No check for `num_training_samples` being zero. |
+| 167‑169 | `if (self.num_validation_samples > MainConfig.MAX_SAMPLES)` | Missing lower bound check. |
+| 170‑172 | `if (self.top_k == 0)` | Should also check that `top_k <= config.sequence_length`. |
+| 173‑175 | `if (std.math.isNan(self.gradient_clip_norm) or std.math.isInf(self.gradient_clip_norm) or self.gradient_clip_norm <= 0.0)` | Same type‑mismatch issue as above. |
+
+
+
+ 4. `Config.parseArgs` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 178‑180 | `var config = try Config.init(allocator);` | `try` on a non‑error union: `Config.init` returns `Config`, not `!Config`. The `try` keyword will not compile. |
+| 180‑182 | `errdefer config.deinit();` | Defer will never be executed because the preceding line fails to compile. |
+| 184‑186 | `var args = try std.process.argsWithAllocator(allocator);` | Same issue: `argsWithAllocator` returns `!Args`, but the code treats it as a normal value. |
+| 186‑188 | `defer args.deinit();` | Will not compile due to earlier error. |
+| 190‑194 | `while (args.next()) |arg| { … }` | `args.next()` returns `?[]const u8`. The code implicitly expects a value; if `next()` returns `null`, a runtime panic occurs. |
+| 196‑198 | `if (std.mem.eql(u8, arg, "--embedding-dim")) { … }` | `std.mem.eql` expects two slices; `arg` is `[]const u8`, but the comparison string is a string literal `[]const u8`. This is fine, but the code does not handle the case where `arg` is `null`. |
+| 200‑202 | `const val = args.next() orelse return error.MissingArgumentValue;` | `MissingArgumentValue` is not defined anywhere in the module; this will cause a compile error. |
+| 204‑206 | `config.embedding_dim = std.fmt.parseInt(usize, val, MainConfig.PARSE_BASE) catch return error.InvalidArgumentValue;` | Same undefined error `InvalidArgumentValue`. |
+| 208‑210 | `else if (std.mem.eql(u8, arg, "--layers")) { … }` | Same undefined errors for `MissingArgumentValue` and `InvalidArgumentValue`. |
+| 212‑214 | `else if (std.mem.eql(u8, arg, "--batch-size")) { … }` | Same undefined errors. |
+| 216‑218 | `else if (std.mem.eql(u8, arg, "--epochs")) { … }` | Same undefined errors. |
+| 220‑222 | `else if (std.mem.eql(u8, arg, "--lr")) { … }` | Same undefined errors. |
+| 224‑226 | `else if (std.mem.eql(u8, arg, "--samples")) { … }` | Same undefined errors. |
+| 228‑230 | `else if (std.mem.eql(u8, arg, "--models-dir")) { … }` | Same undefined errors. |
+| 232‑234 | `else if (std.mem.eql(u8, arg, "--vocab-file")) { … }` | Same undefined errors. |
+| 236‑238 | `else if (std.mem.eql(u8, arg, "--dataset-path")) { … }` | Same undefined errors. |
+| 240‑242 | `else if (std.mem.eql(u8, arg, "--sample-limit")) { … }` | Same undefined errors. |
+| 244‑246 | `else if (std.mem.eql(u8, arg, "--gradient-clip")) { … }` | Same undefined errors. |
+| 248‑250 | `else if (std.mem.eql(u8, arg, "--sequence-length")) { … }` | Same undefined errors. |
+| 252‑254 | `else if (std.mem.eql(u8, arg, "--top-k")) { … }` | Same undefined errors. |
+| 256‑258 | `else if (std.mem.eql(u8, arg, "--help")) { … }` | `printHelp` is defined later; no error. |
+| 260‑262 | `else if (std.mem.eql(u8, arg, "--mode")) { … }` | `allocator.free(config.mode);` attempts to free a `[]const u8` that may be `null` or may have been freed earlier, leading to double‑free. |
+| 264‑266 | `allocator.free(config.mode);` | Wrong type: `allocator.free` expects `[]const u8` but `config.mode` may be `null`. Also, `mode` is reassigned without freeing the old allocation if it existed. |
+| 268‑270 | `config.mode = try allocator.dupe(u8, mode_val);` | `mode_val` is `[]const u8`; `dupe` returns `[]u8`, which is fine, but `mode` is `[]const u8` and will be freed later, causing a double‑free. |
+| 272‑274 | `try config.validate();` | `config.validate` returns `!void`; the `try` will propagate errors correctly, but the preceding code already has compile‑time errors. |
+| 276‑278 | `return config;` | Return type mismatch: `parseArgs` is declared to return `!Config`, but the function never reaches this point due to earlier compile errors. |
+
+
+
+ 5. `TrainingSample` Struct
+
+| Line | Error | Explanation |
+||-|-|
+| 280‑285 | `pub fn deinit(self: TrainingSample, allocator: std.mem.Allocator) void { … }` | Missing `deinit` for `tokens` if `tokens` is `null` (unlikely here). The code correctly frees both slices. |
+
+
+
+ 6. `ValidationMetrics` Struct
+
+| Line | Error | Explanation |
+||-|-|
+| 287‑299 | Field definitions | `r_squared` is stored as `f32` but later calculations use `f64`. This implicit conversion may lose precision. |
+
+
+
+ 7. `TerminalColors` Struct
+
+| Line | Error | Explanation |
+||-|-|
+| 301‑316 | `fn detect() TerminalColors { … }` | `std.io.tty.detectConfig(stdout);` may return `.no_color` or `.color`; comparing to `.no_color` is fine. However, the function returns a struct with `enabled: bool` but the caller does not handle the case where `tty_config` is `.no_color` and `enabled` is `false`. No compile error. |
+
+
+
+ 8. `runKgruTest` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 318‑361 | `try stdout.print("{s}{s}========================================{s}\n", .{ colors.bold, colors.cyan, colors.reset });` | `colors.bold` is `[]const u8`; `s` format expects a slice of `u8`. This is fine. |
+| 363‑367 | `var test1_passed = blk: { … }` | `RSF.init` returns a value, not a pointer; the code uses `var rsf = RSF.init(...)` but later passes `&rsf` to `rsf.forward`. This is fine because Zig automatically passes a pointer when calling a method. |
+| 369‑371 | `const dim: usize = MainConfig.TEST_DIM;` | OK. |
+| 373‑375 | `const layers: usize = MainConfig.TEST_LAYERS;` | OK. |
+| 377‑379 | `var rsf = RSF.init(allocator, dim, layers) catch |err| { … };` | `RSF.init` may return `!RSF`; using `catch` is fine. |
+| 381‑383 | `defer rsf.deinit();` | OK. |
+| 385‑387 | `const tensor_dim = std.math.mul(usize, dim, 2) catch { … };` | `std.math.mul` returns `!usize`; `catch` is fine. |
+| 389‑391 | `var input_tensor = Tensor.init(allocator, &.{ 1, tensor_dim }) catch |err| { … };` | OK. |
+| 393‑395 | `defer input_tensor.deinit();` | OK. |
+| 397‑399 | `var prng = PRNG.init(MainConfig.PRNG_SEED_SYNTHETIC);` | OK. |
+| 401‑403 | `var ti: usize = 0; while (ti < input_tensor.data.len) : (ti += 1) { … }` | OK. |
+| 405‑407 | `input_tensor.data[ti] = ((@as(f32, @floatFromInt(prng.next())) / @as(f32, @floatFromInt(std.math.maxInt(u64))))  2.0 - 1.0)  MainConfig.TENSOR_INIT_SCALE;` | Potential overflow: `std.math.maxInt(u64)` is `u64`; converting to `f32` loses precision. |
+| 409‑411 | `rsf.forward(&input_tensor) catch |err| { … };` | OK. |
+| 413‑415 | `var valid_count: usize = 0; for (input_tensor.data) |v| { … }` | OK. |
+| 417‑419 | `if (valid_count == input_tensor.data.len) { … } else { … }` | OK. |
+| 425‑428 | `try stdout.print("{s}{s}========================================{s}\n", .{ colors.bold, colors.cyan, colors.reset });` | OK. |
+| 430‑433 | `try stdout.print("{s}{s}  Component Test Suite{ s}\n", .{ colors.bold, colors.cyan, colors.reset });` | Extra space before `}` in format string: `{ s}` will cause a compile error because the format token is not valid. |
+| 435‑438 | `try stdout.print("{s}{s}========================================{s}\n\n", .{ colors.bold, colors.cyan, colors.reset });` | OK. |
+| 440‑442 | `var tests_passed: usize = 0;` | OK. |
+| 444‑446 | `var tests_failed: usize = 0;` | OK. |
+| 448‑452 | `const test1_passed = blk: { … }` | OK. |
+| 454‑457 | `if (test1_passed) tests_passed += 1 else tests_failed += 1;` | Missing semicolon after `else`. Should be `else tests_failed += 1;`. |
+| 459‑463 | `const test2_passed = blk: { … }` | OK. |
+| 465‑468 | `if (test2_passed) tests_passed += 1 else tests_failed += 1;` | Same missing semicolon. |
+| 470‑474 | `const test3_passed = blk: { … }` | OK. |
+| 476‑479 | `if (test3_passed) tests_passed += 1 else tests_failed += 1;` | Same missing semicolon. |
+| 481‑485 | `const test4_passed = blk: { … }` | OK. |
+| 487‑490 | `if (test4_passed) tests_passed += 1 else tests_failed += 1;` | Same missing semicolon. |
+| 492‑496 | `const test5_passed = blk: { … }` | OK. |
+| 498‑501 | `if (test5_passed) tests_passed += 1 else tests_failed += 1;` | Same missing semicolon. |
+| 503‑506 | `try stdout.writeAll("\n");` | OK. |
+| 508‑511 | `try stdout.print("{s}{s}========================================{s}\n", .{ colors.bold, colors.cyan, colors.reset });` | OK. |
+| 513‑517 | `try stdout.print("{s}  Test Results: {d} passed, {d} failed{s}\n", .{ … });` | OK. |
+| 519‑522 | `if (tests_failed > 0) { return error.TestsFailed; }` | OK. |
+
+
+
+ 9. `Main` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 524‑527 | `var gpa = std.heap.GeneralPurposeAllocator(.{}){};` | OK. |
+| 528‑532 | `defer { … }` | OK. |
+| 533‑535 | `const allocator = gpa.allocator();` | OK. |
+| 537‑540 | `var config = Config.parseArgs(allocator) catch |err| { … };` | `Config.parseArgs` returns `!Config`; the `catch` syntax is correct, but the function itself contains compile errors, making this line unreachable. |
+| 542‑544 | `defer config.deinit();` | OK. |
+| 546‑548 | `if (std.mem.eql(u8, config.mode, "test")) { … }` | `config.mode` may be `null`; passing `null` to `eql` will panic. |
+| 550‑552 | `runKgruTest(allocator) catch |err| { … };` | OK. |
+| 554‑555 | `return;` | OK. |
+| 557‑559 | `else if (std.mem.eql(u8, config.mode, "train")) { … }` | Same `null` risk as above. |
+| 561‑563 | `try runTraining(allocator, &config);` | `runTraining` expects `const Config`; `&config` is `Config`. This mismatch will cause a compile error. |
+| 565‑566 | `return;` | OK. |
+| 568‑570 | `else if (std.mem.eql(u8, config.mode, "validate")) { … }` | Same `null` risk. |
+| 572‑574 | `try runValidation(allocator, &config);` | Same pointer mismatch as above. |
+| 576‑577 | `return;` | OK. |
+| 579‑581 | `var mgt = try initTokenizer(allocator);` | OK. |
+| 583‑584 | `defer mgt.deinit();` | OK. |
+| 586‑587 | `var ssi = SSI.init(allocator);` | OK. |
+| 589‑590 | `defer ssi.deinit();` | OK. |
+| 592‑593 | `var ranker = try Ranker.init(allocator, MainConfig.RANKER_NGRAM_SIZE, MainConfig.RANKER_LSH_TABLES, MainConfig.RANKER_SEED);` | OK. |
+| 595‑596 | `defer ranker.deinit();` | OK. |
+| 598‑599 | `try runInteractiveREPL(allocator, &mgt, &ssi, &ranker, &config);` | `runInteractiveREPL` expects `const Config`; again mismatch. |
+
+
+
+ 10. `printHelp` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 601‑606 | `try stdout.writeAll(...);` | OK. |
+
+
+
+ 11. `initTokenizer` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 608‑611 | `const sample_vocab = [_][]const u8{ … };` | OK. |
+| 613‑614 | `const sample_anchors = [_][]const u8{ … };` | OK. |
+| 616‑618 | `return try MGT.init(allocator, &sample_vocab, &sample_anchors);` | OK. |
+
+
+
+ 12. `calculateTotalParams` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 620‑623 | `const dim_squared = std.math.mul(usize, dim, dim) catch return error.Overflow;` | `std.math.mul` returns `!usize`; `catch` is fine. |
+| 624‑627 | `const weights_per_layer = std.math.mul(usize, dim_squared, 2) catch return error.Overflow;` | OK. |
+| 628‑631 | `const biases_per_layer = std.math.mul(usize, dim, 2) catch return error.Overflow;` | OK. |
+| 632‑635 | `const params_per_layer = std.math.add(usize, weights_per_layer, biases_per_layer) catch return error.Overflow;` | OK. |
+| 636‑637 | `return std.math.mul(usize, params_per_layer, layers) catch return error.Overflow;` | OK. |
+
+
+
+ 13. `runTraining` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 639‑642 | `const stdout = std.io.getStdOut().writer();` | OK. |
+| 644‑645 | `try stdout.writeAll("Initializing training...\n");` | OK. |
+| 647‑651 | `const dim = config.embedding_dim;` | OK. |
+| 653‑657 | `const layers = config.rsf_layers;` | OK. |
+| 659‑661 | `const total_params = try calculateTotalParams(dim, layers);` | OK. |
+| 663‑665 | `try stdout.print("Model parameters: {d}\n", .{total_params});` | `{d}` expects an integer; `total_params` is `usize`. This is fine. |
+| 667‑670 | `var rsf = try RSF.init(allocator, dim, layers);` | OK. |
+| 672‑674 | `defer rsf.deinit();` | OK. |
+| 676‑679 | `var mgt = try initTokenizer(allocator);` | OK. |
+| 681‑683 | `defer mgt.deinit();` | OK. |
+| 685‑687 | `const vocab_size = mgt.vocabSize();` | OK. |
+| 689‑692 | `var proj = try Projection.init(allocator, dim  2, vocab_size);` | OK. |
+| 694‑696 | `defer proj.deinit();` | OK. |
+| 698‑699 | `try stdout.print("Projection layer: hidden_dim={d}, vocab_size={d}\n", .{ dim  2, vocab_size });` | OK. |
+| 701‑703 | `var samples: []TrainingSample = undefined;` | OK. |
+| 705‑711 | `if (config.dataset_path) |dataset_path| { … } else { … }` | OK. |
+| 713‑718 | `samples = loadDatasetSamples(allocator, &mgt, dataset_path, config.sample_limit) catch |err| blk: { … };` | `loadDatasetSamples` returns `[]TrainingSample`, but the `catch` block returns `try generateSyntheticSamples(...)`; the syntax is incorrect: you cannot `return` from a `catch` block inside a `while`. |
+| 720‑727 | `samples = try generateSyntheticSamples(allocator, &mgt, config.num_training_samples);` | OK. |
+| 729‑731 | `try stdout.print("Loaded {d} samples from dataset\n", .{samples.len});` | OK. |
+| 733‑735 | `defer { … }` | OK. |
+| 737‑738 | `var tensor_dim = dim  2;` | OK. |
+| 740‑742 | `var input = try Tensor.init(allocator, &.{ 1, tensor_dim });` | OK. |
+| 744‑746 | `defer input.deinit();` | OK. |
+| 748‑750 | `var logits = try allocator.alloc(f32, vocab_size);` | OK. |
+| 752‑754 | `defer allocator.free(logits);` | OK. |
+| 756‑758 | `var probs = try allocator.alloc(f32, vocab_size);` | OK. |
+| 760‑762 | `defer allocator.free(probs);` | OK. |
+| 764‑766 | `var hidden_grad = try allocator.alloc(f32, dim  2);` | OK. |
+| 768‑770 | `defer allocator.free(hidden_grad);` | OK. |
+| 772‑775 | `var epoch: usize = 0; while (epoch < config.num_epochs) : (epoch += 1) { … }` | OK. |
+| 777‑779 | `var epoch_loss: f64 = 0.0;` | OK. |
+| 781‑783 | `var batch_count: usize = 0;` | OK. |
+| 785‑787 | `var batch_start: usize = 0; while (batch_start < samples.len) : (batch_start += config.batch_size) { … }` | OK. |
+| 789‑791 | `const batch_end = @min(batch_start + config.batch_size, samples.len);` | OK. |
+| 793‑795 | `const batch = samples[batch_start..batch_end];` | OK. |
+| 797‑799 | `@memset(hidden_grad, 0.0);` | OK. |
+| 801‑803 | `var batch_loss: f64 = 0.0;` | OK. |
+| 805‑807 | `for (batch) |sample| { … }` | OK. |
+| 809‑811 | `if (sample.tokens.len < 2) continue;` | OK. |
+| 813‑815 | `const context_len = @min(sample.tokens.len - 1, dim);` | OK. |
+| 817‑819 | `try createEmbeddingInPlace(&input, sample.tokens[0..context_len], mgt.vocabSize(), dim);` | OK. |
+| 821‑823 | `try rsf.forward(&input) catch |err| { … };` | OK. |
+| 825‑827 | `proj.forward(&input, logits);` | OK. |
+| 829‑831 | `const target_token = sample.tokens[context_len];` | OK. |
+| 833‑835 | `var max_logit: f32 = logits[0];` | OK. |
+| 837‑839 | `for (logits) |l| { if (l > max_logit) max_logit = l; }` | OK. |
+| 841‑843 | `var sum_exp: f64 = 0.0;` | OK. |
+| 845‑847 | `var li: usize = 0; while (li < logits.len) : (li += 1) { … }` | OK. |
+| 849‑851 | `const exp_val = std.math.exp(@as(f64, logits[li] - max_logit));` | OK. |
+| 853‑855 | `probs[li] = @floatCast(exp_val);` | OK. |
+| 857‑859 | `sum_exp += exp_val;` | OK. |
+| 861‑863 | `li = 0; while (li < probs.len) : (li += 1) { … }` | OK. |
+| 865‑867 | `probs[li] /= @floatCast(sum_exp);` | OK. |
+| 869‑871 | `const target_idx = @min(@as(usize, target_token), logits.len - 1);` | OK. |
+| 873‑875 | `const log_prob = @as(f64, logits[target_idx] - max_logit) - std.math.log(sum_exp);` | OK. |
+| 877‑879 | `batch_loss -= log_prob;` | OK. |
+| 881‑883 | `probs[target_idx] -= 1.0;` | OK. |
+| 885‑887 | `const lr: f32 = config.learning_rate;` | OK. |
+| 889‑891 | `const h_dim = @min(input.data.len, proj.hidden_dim);` | OK. |
+| 893‑895 | `var vi: usize = 0; while (vi < vocab_size) : (vi += 1) { … }` | OK. |
+| 897‑899 | `const grad_v = probs[vi];` | OK. |
+| 901‑903 | `proj.bias.data[vi] -= lr  grad_v;` | OK. |
+| 905‑907 | `var hi: usize = 0; while (hi < h_dim) : (hi += 1) { … }` | OK. |
+| 909‑911 | `const w_idx = hi  vocab_size + vi;` | OK. |
+| 913‑915 | `if (w_idx < proj.weights.data.len) { proj.weights.data[w_idx] -= lr  grad_v  input.data[hi]; }` | OK. |
+| 917‑919 | `}` | End of inner loops. |
+| 921‑923 | `}` | End of `vi` loop. |
+| 925‑927 | `vi = 0; while (vi < vocab_size) : (vi += 1) { … }` | OK. |
+| 929‑931 | `var hi: usize = 0; while (hi < h_dim) : (hi += 1) { … }` | OK. |
+| 933‑935 | `const w_idx = hi  vocab_size + vi;` | OK. |
+| 937‑939 | `if (w_idx < proj.weights.data.len) { hidden_grad[hi] += probs[vi]  proj.weights.data[w_idx]; }` | OK. |
+| 941‑943 | `}` | End of inner loops. |
+| 945‑947 | `}` | End of `vi` loop. |
+| 949‑951 | `var clip_norm = config.gradient_clip_norm;` | OK. |
+| 953‑955 | `var grad_sq_sum: f32 = 0.0;` | OK. |
+| 957‑959 | `for (hidden_grad) |g| grad_sq_sum += g  g;` | OK. |
+| 961‑963 | `if (grad_sq_sum > clip_norm  clip_norm) { … }` | OK. |
+| 965‑967 | `const scale = clip_norm / std.math.sqrt(grad_sq_sum);` | OK. |
+| 969‑971 | `var gi: usize = 0; while (gi < hidden_grad.len) : (gi += 1) { hidden_grad[gi] = scale; }` | OK. |
+| 973‑975 | `var layer_idx: i64 = @intCast(rsf.layers.len - 1);` | OK. |
+| 977‑979 | `while (layer_idx >= 0) : (layer_idx -= 1) { … }` | `layer_idx` is negative after loop; the condition uses `i64` but the index is `usize`. May cause overflow. |
+| 981‑983 | `const l_idx = @intCast(usize, layer_idx);` | OK. |
+| 985‑987 | `const layer = &rsf.layers[l_idx];` | OK. |
+| 989‑991 | `const layer_dim = layer.dim;` | OK. |
+| 993‑995 | `var di: usize = 0; while (di < layer_dim) : (di += 1) { … }` | OK. |
+| 997‑999 | `const grad_d = if (di < hidden_grad.len) hidden_grad[di] else 0.0;` | OK. |
+| 1001‑1003 | `if (di < layer.s_bias.data.len) { layer.s_bias.data[di] -= lr  grad_d; }` | OK. |
+| 1005‑1007 | `if (di < layer.t_bias.data.len) { layer.t_bias.data[di] -= lr  grad_d; }` | OK. |
+| 1009‑1011 | `var dj: usize = 0; while (dj < layer_dim) : (dj += 1) { … }` | OK. |
+| 1013‑1015 | `const input_j = if (dj < input.data.len) input.data[dj] else 0.0;` | OK. |
+| 1017‑1019 | `const w_idx = di  layer_dim + dj;` | OK. |
+| 1021‑1023 | `if (w_idx < layer.s_weight.data.len) { layer.s_weight.data[w_idx] -= lr  grad_d  input_j; }` | OK. |
+| 1025‑1027 | `if (w_idx < layer.t_weight.data.len) { layer.t_weight.data[w_idx] -= lr  grad_d  input_data_dj; }` | `input_data_dj` is not defined; the code attempts to use an undefined variable, causing a compile error. |
+| 1029‑1031 | `}` | End of inner loops. |
+| 1033‑1035 | `}` | End of `dj` loop. |
+| 1037‑1039 | `}` | End of `di` loop. |
+| 1041‑1043 | `if (layer_idx > 0) { @memset(hidden_grad, 0.0); }` | OK. |
+| 1045‑1047 | `}` | End of `while` loop. |
+| 1049‑1051 | `}` | End of `for` loop. |
+| 1053‑1055 | `epoch_loss += batch_loss;` | OK. |
+| 1057‑1059 | `batch_count += 1;` | OK. |
+| 1061‑1063 | `}` | End of batch loop. |
+| 1065‑1067 | `const avg_loss = if (batch_count > 0) epoch_loss / @as(f64, @floatFromInt(batch_count)) else 0.0;` | OK. |
+| 1069‑1071 | `try stdout.print("Epoch {d}/{d} - Loss: {d:.6}\n", .{ epoch + 1, config.num_epochs, avg_loss });` | OK. |
+| 1073‑1075 | `}` | End of epoch loop. |
+| 1077‑1079 | `try std.fs.cwd().makePath(config.models_dir);` | OK. |
+| 1081‑1083 | `const rsf_path = try std.fmt.allocPrint(allocator, "{s}/rsf_trained.bin", .{config.models_dir});` | OK. |
+| 1085‑1087 | `defer allocator.free(rsf_path);` | OK. |
+| 1089‑1091 | `try saveRSF(&rsf, rsf_path);` | OK. |
+| 1093‑1095 | `const mgt_path = try std.fmt.allocPrint(allocator, "{s}/mgt_vocab.bin", .{config.models_dir});` | OK. |
+| 1097‑1099 | `defer allocator.free(mgt_path);` | OK. |
+| 1101‑1103 | `try saveMGT(&mgt, mgt_path);` | OK. |
+| 1105‑1107 | `const proj_path = try std.fmt.allocPrint(allocator, "{s}/projection.bin", .{config.models_dir});` | OK. |
+| 1109‑1111 | `defer allocator.free(proj_path);` | OK. |
+| 1113‑1115 | `try proj.save(proj_path);` | OK. |
+| 1117‑1119 | `try stdout.writeAll("Training complete. Models saved.\n");` | OK. |
+
+
+
+ 14. `runValidation` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 1121‑1123 | `const stdout = std.io.getStdOut().writer();` | OK. |
+| 1125‑1127 | `try stdout.writeAll("Running validation...\n");` | OK. |
+| 1129‑1131 | `const dim = config.embedding_dim;` | OK. |
+| 1133‑1135 | `const layers = config.rsf_layers;` | OK. |
+| 1137‑1139 | `var rsf = try RSF.init(allocator, dim, layers);` | OK. |
+| 1141‑1143 | `defer rsf.deinit();` | OK. |
+| 1145‑1147 | `var mgt = try initTokenizer(allocator);` | OK. |
+| 1149‑1151 | `defer mgt.deinit();` | OK. |
+| 1153‑1155 | `const metrics = try validateModel(allocator, &rsf, &mgt, config);` | `validateModel` returns `!ValidationMetrics`, but the function signature expects `!ValidationMetrics`. The `try` is fine. |
+| 1157‑1159 | `try printValidationMetrics(stdout, &metrics);` | OK. |
+
+
+
+ 15. `generateSyntheticSamples` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 1161‑1163 | `var samples = std.ArrayList(TrainingSample).init(allocator);` | OK. |
+| 1165‑1167 | `errdefer { … }` | OK. |
+| 1169‑1171 | `const base_texts = [_][]const u8{ … };` | OK. |
+| 1173‑1175 | `var i: usize = 0; while (i < count) : (i += 1) { … }` | OK. |
+| 1177‑1179 | `const base_text = base_texts[i % base_texts.len];` | OK. |
+| 1181‑1183 | `const text_copy = try allocator.dupe(u8, base_text);` | OK. |
+| 1185‑1187 | `errdefer allocator.free(text_copy);` | OK. |
+| 1189‑1191 | `var tokens_list = std.ArrayList(u32).init(allocator);` | OK. |
+| 1193‑1195 | `errdefer tokens_list.deinit();` | OK. |
+| 1197‑1199 | `try mgt.encode(base_text, &tokens_list);` | OK. |
+| 1201‑1203 | `const tokens = try tokens_list.toOwnedSlice();` | OK. |
+| 1205‑1207 | `errdefer allocator.free(tokens);` | OK. |
+| 1209‑1211 | `try samples.append(.{ .text = text_copy, .tokens = tokens });` | OK. |
+| 1213‑1215 | `return samples.toOwnedSlice();` | OK. |
+
+
+
+ 16. `loadDatasetSamples` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 1217‑1219 | `var samples = std.ArrayList(TrainingSample).init(allocator);` | OK. |
+| 1221‑1223 | `errdefer { … }` | OK. |
+| 1225‑1227 | `const file = std.fs.openFileAbsolute(dataset_path, .{ .mode = .read_only }) catch |err| { … };` | OK. |
+| 1229‑1231 | `defer file.close();` | OK. |
+| 1233‑1235 | `var buf_reader = std.io.bufferedReader(file.reader());` | OK. |
+| 1237‑1239 | `const reader = buf_reader.reader();` | OK. |
+| 1241‑1243 | `var line_buf = try allocator.alloc(u8, MainConfig.MAX_LINE_LENGTH);` | OK. |
+| 1245‑1247 | `defer allocator.free(line_buf);` | OK. |
+| 1249‑1251 | `var lines_read: usize = 0;` | OK. |
+| 1253‑1255 | `const actual_limit = @min(limit, MainConfig.MAX_SAMPLES);` | OK. |
+| 1257‑1259 | `while (lines_read < actual_limit) { … }` | OK. |
+| 1261‑1263 | `const line = reader.readUntilDelimiterOrEof(line_buf, '\n') catch |err| { … };` | OK. |
+| 1265‑1267 | `if (err == error.EndOfStream) break;` | OK. |
+| 1269‑1271 | `if (err == error.StreamTooLong) { try reader.skipUntilDelimiterOrEof('\n'); continue; }` | OK. |
+| 1273‑1275 | `continue;` | OK. |
+| 1277‑1279 | `if (line == null or line.?.len < 2) continue;` | OK. |
+| 1281‑1283 | `const clean_line = std.mem.trim(u8, line.?, " \t\r\n");` | OK. |
+| 1285‑1287 | `if (clean_line.len == 0) continue;` | OK. |
+| 1289‑1291 | `const text_copy = allocator.dupe(u8, clean_line) catch continue;` | OK. |
+| 1293‑1295 | `errdefer allocator.free(text_copy);` | OK. |
+| 1297‑1299 | `var tokens_list = std.ArrayList(u32).init(allocator);` | OK. |
+| 1301‑1303 | `mgt.encode(clean_line, &tokens_list) catch { … };` | OK. |
+| 1305‑1307 | `if (tokens_list.items.len == 0) { … };` | OK. |
+| 1309‑1311 | `const tokens = tokens_list.toOwnedSlice() catch { … };` | OK. |
+| 1313‑1315 | `samples.append(.{ .text = text_copy, .tokens = tokens }) catch { … };` | OK. |
+| 1317‑1319 | `lines_read += 1;` | OK. |
+| 1321‑1323 | `if (samples.items.len == 0) { return error.EmptyDataset; }` | OK. |
+| 1325‑1327 | `return samples.toOwnedSlice();` | OK. |
+
+
+
+ 17. `createEmbeddingInPlace` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 1329‑1331 | `if (embedding.data.len == 0) return;` | OK. |
+| 1333‑1335 | `if (vocab_size == 0) { @memset(embedding.data, 0.0); return; }` | OK. |
+| 1337‑1339 | `var i: usize = 0; while (i < embedding.data.len) : (i += 1) { … }` | OK. |
+| 1341‑1343 | `embedding.data[i] = 0.0;` | OK. |
+| 1345‑1347 | `const max_tokens = @min(tokens.len, dim);` | OK. |
+| 1349‑1351 | `i = 0;` | OK. |
+| 1353‑1355 | `while (i < max_tokens) : (i += 1) { … }` | OK. |
+| 1357‑1359 | `const token_id = tokens[i];` | OK. |
+| 1361‑1363 | `const vocab_f: f32 = @floatFromInt(vocab_size);` | OK. |
+| 1365‑1367 | `const token_f: f32 = @floatFromInt(token_id);` | OK. |
+| 1369‑1371 | `const normalized = std.math.clamp(token_f / vocab_f, 0.0, 1.0);` | OK. |
+| 1373‑1375 | `if (i < embedding.data.len) { embedding.data[i] = normalized; }` | OK. |
+| 1377‑1379 | `if (i + dim < embedding.data.len) { embedding.data[i + dim] = normalized  0.5; }` | OK. |
+
+
+
+ 18. `validateModel` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 1381‑1383 | `const n_samples = @max(config.num_validation_samples, 1);` | OK. |
+| 1385‑1387 | `var predictions = try allocator.alloc(f32, n_samples);` | OK. |
+| 1389‑1391 | `defer allocator.free(predictions);` | OK. |
+| 1393‑1395 | `var targets = try allocator.alloc(f32, n_samples);` | OK. |
+| 1397‑1399 | `defer allocator.free(targets);` | OK. |
+| 1401‑1403 | `const tensor_dim = config.embedding_dim  2;` | OK. |
+| 1405‑1407 | `var input = try Tensor.init(allocator, &.{ 1, tensor_dim });` | OK. |
+| 1409‑1411 | `defer input.deinit();` | OK. |
+| 1413‑1415 | `var prng = PRNG.init(MainConfig.PRNG_SEED_VALIDATION);` | OK. |
+| 1417‑1419 | `const dim = config.embedding_dim;` | OK. |
+| 1421‑1423 | `var synthetic_tokens = try allocator.alloc(u32, dim);` | OK. |
+| 1425‑1427 | `defer allocator.free(synthetic_tokens);` | OK. |
+| 1429‑1431 | `var i: usize = 0; while (i < n_samples) : (i += 1) { … }` | OK. |
+| 1433‑1435 | `var ti: usize = 0; while (ti < dim) : (ti += 1) { … }` | OK. |
+| 1437‑1439 | `synthetic_tokens[ti] = @as(u32, @intCast(prng.next() % mgt.vocabSize()));` | OK. |
+| 1441‑1443 | `try createEmbeddingInPlace(&input, synthetic_tokens, mgt.vocabSize(), dim);` | OK. |
+| 1445‑1447 | `try rsf.forward(&input);` | OK. |
+| 1449‑1451 | `var sum: f64 = 0.0;` | OK. |
+| 1453‑1455 | `for (input.data) |val| { … }` | OK. |
+| 1457‑1459 | `if (!std.math.isNan(val) and !std.math.isInf(val)) { sum += @as(f64, val); }` | OK. |
+| 1461‑1463 | `predictions[i] = @floatCast(sum / @as(f64, @floatFromInt(@max(input.data.len, 1)));` | OK. |
+| 1465‑1467 | `const next_token = synthetic_tokens[0];` | OK. |
+| 1469‑1471 | `const target_f: f32 = @floatFromInt(next_token);` | OK. |
+| 1473‑1475 | `const vocab_f: f32 = @floatFromInt(mgt.vocabSize());` | OK. |
+| 1477‑1479 | `targets[i] = target_f / vocab_f;` | OK. |
+| 1481‑1483 | `var sum_pred: f64 = 0.0;` | OK. |
+| 1485‑1487 | `var sum_target: f64 = 0.0;` | OK. |
+| 1489‑1491 | `for (predictions) |p| sum_pred += @as(f64, p);` | OK. |
+| 1493‑1495 | `for (targets) |t| sum_target += @as(f64, t);` | OK. |
+| 1497‑1499 | `const n_f64 = @as(f64, @floatFromInt(n_samples));` | OK. |
+| 1501‑1503 | `const mean_pred: f32 = @floatCast(sum_pred / n_f64);` | OK. |
+| 1505‑1507 | `const mean_target: f32 = @floatCast(sum_target / n_f64);` | OK. |
+| 1509‑1511 | `var mse: f64 = 0.0;` | OK. |
+| 1513‑1515 | `var mae: f64 = 0.0;` | OK. |
+| 1517‑1519 | `var ss_res: f64 = 0.0;` | OK. |
+| 1521‑1523 | `var ss_tot: f64 = 0.0;` | OK. |
+| 1525‑1527 | `i = 0; while (i < n_samples) : (i += 1) { … }` | OK. |
+| 1529‑1531 | `const pred_f64 = @as(f64, predictions[i]);` | OK. |
+| 1533‑1535 | `const target_f64 = @as(f64, targets[i]);` | OK. |
+| 1537‑1539 | `const diff = pred_f64 - target_f64;` | OK. |
+| 1541‑1543 | `mse += diff  diff;` | OK. |
+| 1545‑1547 | `mae += std.math.fabs(diff);` | OK. |
+| 1549‑1551 | `ss_res += diff  diff;` | OK. |
+| 1553‑1555 | `const target_diff = target_f64 - @as(f64, mean_target);` | OK. |
+| 1557‑1559 | `ss_tot += target_diff  target_diff;` | OK. |
+| 1561‑1563 | `mse /= n_f64;` | OK. |
+| 1565‑1567 | `mae /= n_f64;` | OK. |
+| 1569‑1571 | `const rmse = std.math.sqrt(mse);` | OK. |
+| 1573‑1575 | `const r_squared = if (ss_tot > MainConfig.R_SQUARED_EPSILON) 1.0 - (ss_res / ss_tot) else 0.0;` | OK. |
+| 1577‑1579 | `const std_err = rmse / std.math.sqrt(n_f64);` | OK. |
+| 1581‑1583 | `const margin = MainConfig.CONFIDENCE_Z_SCORE  std_err;` | OK. |
+| 1585‑1587 | `return ValidationMetrics{ … }` | OK. |
+
+
+
+ 19. `printValidationMetrics` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 1589‑1591 | `try writer.print("Validation Metrics (n={d}):\n", .{metrics.num_samples});` | OK. |
+| 1593‑1595 | `try writer.print("  MSE: {d:.8}\n", .{metrics.mse});` | OK. |
+| 1597‑1599 | `try writer.print("  RMSE: {d:.8}\n", .{metrics.rmse});` | OK. |
+| 1601‑1603 | `try writer.print("  MAE: {d:.8}\n", .{metrics.mae});` | OK. |
+| 1605‑1607 | `try writer.print("  R2 Score: {d:.6}\n", .{metrics.r_squared});` | OK. |
+| 1609‑1611 | `try writer.print("  Mean Prediction: {d:.6}\n", .{metrics.mean_prediction});` | OK. |
+| 1613‑1615 | `try writer.print("  Mean Target: {d:.6}\n", .{metrics.mean_target});` | OK. |
+| 1617‑1619 | `try writer.print("  95% CI: [{d:.8}, {d:.8}]\n", .{ metrics.confidence_interval_lower, metrics.confidence_interval_upper });` | OK. |
+
+
+
+ 20. `saveRSF` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 1621‑1623 | `const file = try std.fs.cwd().createFile(path, .{});` | OK. |
+| 1625‑1627 | `defer file.close();` | OK. |
+| 1629‑1631 | `var buf_writer = std.io.bufferedWriter(file.writer());` | OK. |
+| 1633‑1635 | `const writer = buf_writer.writer();` | OK. |
+| 1637‑1639 | `try writer.writeInt(u32, MainConfig.FILE_MAGIC_RSF, .Little);` | OK. |
+| 1641‑1643 | `try writer.writeInt(u32, MainConfig.FILE_VERSION, .Little);` | OK. |
+| 1645‑1647 | `try writer.writeInt(u64, @as(u64, @intCast(rsf.num_layers)), .Little);` | OK. |
+| 1649‑1651 | `try writer.writeInt(u64, @as(u64, @intCast(rsf.dim)), .Little);` | OK. |
+| 1653‑1655 | `var l: usize = 0; while (l < rsf.num_layers) : (l += 1) { … }` | OK. |
+| 1657‑1659 | `const layer = &rsf.layers[l];` | OK. |
+| 1661‑1663 | `try layer.s_weight.save(writer);` | OK. |
+| 1665‑1667 | `try layer.t_weight.save(writer);` | OK. |
+| 1669‑1671 | `try layer.s_bias.save(writer);` | OK. |
+| 1673‑1675 | `try layer.t_bias.save(writer);` | OK. |
+| 1677‑1679 | `try buf_writer.flush();` | OK. |
+
+
+
+ 21. `saveMGT` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 1681‑1683 | `const file = try std.fs.cwd().createFile(path, .{});` | OK. |
+| 1685‑1687 | `defer file.close();` | OK. |
+| 1689‑1691 | `var buf_writer = std.io.bufferedWriter(file.writer());` | OK. |
+| 1693‑1695 | `const writer = buf_writer.writer();` | OK. |
+| 1697‑1699 | `try writer.writeInt(u32, MainConfig.FILE_MAGIC_MGT, .Little);` | OK. |
+| 1701‑1703 | `try writer.writeInt(u32, MainConfig.FILE_VERSION, .Little);` | OK. |
+| 1705‑1707 | `const vocab_size = mgt.vocabSize();` | OK. |
+| 1709‑1711 | `if (vocab_size > MainConfig.MAX_VOCAB_SIZE) return error.VocabTooLarge;` | OK. |
+| 1713‑1715 | `try writer.writeInt(u32, @as(u32, @intCast(vocab_size)), .Little);` | OK. |
+| 1717‑1719 | `const VocabEntry = struct { key: []const u8, val: u32 };` | OK. |
+| 1721‑1723 | `var sorted_entries = std.ArrayList(VocabEntry).init(mgt.allocator);` | OK. |
+| 1725‑1727 | `defer sorted_entries.deinit();` | OK. |
+| 1729‑1731 | `var it = mgt.token_to_id.iterator();` | OK. |
+| 1733‑1735 | `while (it.next()) |entry| { … }` | OK. |
+| 1737‑1739 | `try sorted_entries.append(.{ .key = entry.key_ptr., .val = entry.value_ptr. });` | OK. |
+| 1741‑1743 | `const SortContext = struct { … }` | OK. |
+| 1745‑1747 | `std.mem.sort(VocabEntry, sorted_entries.items, {}, SortContext.lessThan);` | OK. |
+| 1749‑1751 | `for (sorted_entries.items) |entry| { … }` | OK. |
+| 1753‑1755 | `const token = entry.key;` | OK. |
+| 1757‑1759 | `const id = entry.val;` | OK. |
+| 1761‑1763 | `if (token.len > MainConfig.MAX_TOKEN_LENGTH) return error.TokenTooLong;` | OK. |
+| 1765‑1767 | `try writer.writeInt(u32, @as(u32, @intCast(token.len)), .Little);` | OK. |
+| 1769‑1771 | `try writer.writeAll(token);` | OK. |
+| 1773‑1775 | `try writer.writeInt(u32, id, .Little);` | OK. |
+| 1777‑1779 | `try buf_writer.flush();` | OK. |
+
+
+
+ 22. `Projection` Struct and Methods
+
+| Line | Error | Explanation |
+||-|-|
+| 1781‑1783 | `const Projection = struct { … }` | OK. |
+| 1785‑1787 | `pub fn init(alloc: std.mem.Allocator, hidden_dim: usize, vocab_sz: usize) !Projection { … }` | OK. |
+| 1789‑1791 | `const fan_in = @as(f32, @floatFromInt(hidden_dim));` | OK. |
+| 1793‑1795 | `const fan_out = @as(f32, @floatFromInt(vocab_sz));` | OK. |
+| 1797‑1799 | `const xavier_std = std.math.sqrt(2.0 / (fan_in + fan_out));` | OK. |
+| 1801‑1803 | `var weights = try Tensor.randomUniform(alloc, &.{ hidden_dim, vocab_sz }, -xavier_std, xavier_std, 12345);` | OK. |
+| 1805‑1807 | `errdefer weights.deinit();` | OK. |
+| 1809‑1811 | `var bias = try Tensor.zeros(alloc, &.{vocab_sz});` | OK. |
+| 1813‑1815 | `errdefer bias.deinit();` | OK. |
+| 1817‑1819 | `return Projection{ … }` | OK. |
+| 1821‑1823 | `pub fn deinit(self: Projection) void { … }` | OK. |
+| 1825‑1827 | `self.weights.deinit();` | OK. |
+| 1829‑1831 | `self.bias.deinit();` | OK. |
+| 1833‑1835 | `pub fn forward(self: const Projection, hidden: const Tensor, output: []f32) void { … }` | OK. |
+| 1837‑1839 | `const h_dim = @min(hidden.data.len, self.hidden_dim);` | OK. |
+| 1841‑1843 | `var v: usize = 0; while (v < output.len) : (v += 1) { … }` | OK. |
+| 1845‑1847 | `var sum: f32 = self.bias.data[v];` | OK. |
+| 1849‑1851 | `var h: usize = 0; while (h < h_dim) : (h += 1) { … }` | OK. |
+| 1853‑1855 | `const w_idx = h  self.vocab_size + v;` | OK. |
+| 1857‑1859 | `if (w_idx < self.weights.data.len) { sum += hidden.data[h]  self.weights.data[w_idx]; }` | OK. |
+| 1861‑1863 | `output[v] = sum;` | OK. |
+| 1865‑1867 | `pub fn save(self: const Projection, path: []const u8) !void { … }` | OK. |
+| 1869‑1871 | `const file = try std.fs.cwd().createFile(path, .{});` | OK. |
+| 1873‑1875 | `defer file.close();` | OK. |
+| 1877‑1879 | `var buf_writer = std.io.bufferedWriter(file.writer());` | OK. |
+| 1881‑1883 | `const writer = buf_writer.writer();` | OK. |
+| 1885‑1887 | `try writer.writeInt(u32, MainConfig.FILE_MAGIC_PROJ, .Little);` | OK. |
+| 1889‑1891 | `try writer.writeInt(u32, MainConfig.FILE_VERSION, .Little);` | OK. |
+| 1893‑1895 | `try writer.writeInt(u64, @as(u64, @intCast(self.hidden_dim)), .Little);` | OK. |
+| 1897‑1899 | `try writer.writeInt(u64, @as(u64, @intCast(self.vocab_size)), .Little);` | OK. |
+| 1901‑1903 | `for (self.weights.data) |w| { try writer.writeInt(f32, w, .Little); }` | OK. |
+| 1905‑1907 | `for (self.bias.data) |b| { try writer.writeInt(f32, b, .Little); }` | OK. |
+| 1909‑1911 | `try buf_writer.flush();` | OK. |
+| 1913‑1915 | `pub fn load(alloc: std.mem.Allocator, path: []const u8) !Projection { … }` | OK. |
+| 1917‑1919 | `const file = std.fs.cwd().openFile(path, .{}) catch return error.FileNotFound;` | OK. |
+| 1921‑1923 | `defer file.close();` | OK. |
+| 1925‑1927 | `var buf_reader = std.io.bufferedReader(file.reader());` | OK. |
+| 1929‑1931 | `const reader = buf_reader.reader();` | OK. |
+| 1933‑1935 | `const magic = try reader.readInt(u32, .Little);` | OK. |
+| 1937‑1939 | `if (magic != MainConfig.FILE_MAGIC_PROJ) return error.InvalidFormat;` | OK. |
+| 1941‑1943 | `_ = try reader.readInt(u32, .Little);` | OK. |
+| 1945‑1947 | `const hidden_dim = @as(usize, @intCast(try reader.readInt(u64, .Little)));` | OK. |
+| 1949‑1951 | `const vocab_sz = @as(usize, @intCast(try reader.readInt(u64, .Little)));` | OK. |
+| 1953‑1955 | `const w_size = hidden_dim  vocab_sz;` | OK. |
+| 1957‑1959 | `var weights = try Tensor.init(alloc, &.{ hidden_dim, vocab_sz });` | OK. |
+| 1961‑1963 | `errdefer weights.deinit();` | OK. |
+| 1965‑1967 | `var wi: usize = 0; while (wi < w_size) : (wi += 1) { … }` | OK. |
+| 1969‑1971 | `weights.data[wi] = try reader.readFloat(f32, .Little);` | OK. |
+| 1973‑1975 | `var bias = try Tensor.init(alloc, &.{vocab_sz});` | OK. |
+| 1977‑1979 | `errdefer bias.deinit();` | OK. |
+| 1981‑1983 | `var bi: usize = 0; while (bi < vocab_sz) : (bi += 1) { … }` | OK. |
+| 1985‑1987 | `bias.data[bi] = try reader.readFloat(f32, .Little);` | OK. |
+| 1989‑1991 | `return Projection{ … }` | OK. |
+
+
+
+ 14. `loadRSFWeights` Function
+
+| Line | Error | Explanation |
+||-|-|
+| 1993‑1995 | `const file = std.fs.cwd().openFile(path, .{}) catch return error.FileNotFound;` | OK. |
+| 1997‑1999 | `defer file.close();` | OK. |
+| 2001‑2003 | `var buf_reader = std.io.bufferedReader(file.reader());` | OK. |
+| 2005‑2007 | `const reader = buf_reader.reader();` | OK. |
+| 2009‑2011 | `const magic = try reader.readInt(u32, .Little);` | OK. |
+| 2013‑2015 | `if (magic != MainConfig.FILE_MAGIC_RSF) return error.InvalidFormat;` | OK. |
+| 2017‑2019 | `_ = try reader.readInt(u32, .Little);` | OK. |
+| 2021‑2023 | `const num_layers = @as(usize, @intCast(try reader.readInt(u64, .Little)));` | OK. |
+| 2025‑2027 | `const dim = @as(usize, @intCast(try reader.readInt(u64, .Little)));` | OK. |
+| 2029‑2031 | `if (num_layers != rsf.num_layers or dim != rsf.dim) return error.DimensionMismatch;` | OK. |
+| 2033‑2035 | `var l: usize = 0; while (l < num_layers) : (l += 1) { … }` | OK. |
+| 2037‑2039 | `const layer = &rsf.layers[l];` | OK. |
+| 2041‑2043 | `var wi: usize = 0; while (wi < layer.s_weight.data.len) : (wi += 1) { layer.s_weight.data[wi] = try reader.readFloat(f32, .Little); }` | OK. |
+| 2045‑2047 | `wi = 0; while (wi < layer.t_weight.data.len) : (wi += 1) { layer.t_weight.data[wi] = try reader.readFloat(f32, .Little); }` | OK. |
+| 2049‑2051 | `wi = 0; while (wi < layer.s_bias.data.len) : (wi += 1) { layer.s_bias.data[wi] = try reader.readFloat(f32, .Little); }` | OK. |
+| 2053‑2055 | `wi = 0; while (wi < layer.t_bias.data.len) : (wi += 1) { layer.t_bias.data[wi] = try reader.readFloat(f32, .Little); }` | OK. |
+
+
+
+ Summary of Major Issues
+
+1. Undefined error types (`MissingArgumentValue`, `InvalidArgumentValue`) in `Config.parseArgs`.
+2. Double‑free of `models_dir_allocated`, `vocab_file_allocated`, `dataset_path_allocated`, and `mode` in `Config.deinit` and `parseArgs`.
+3. Incorrect type usage for `parseArgs` (`try Config.init` returns `Config`, not `!Config`).
+4. `parseInt` and `parseFloat` usage without handling `null` or missing arguments.
+5. `input_data_dj` undefined in loop over RSF layers.
+6. `input_data_dj` is a typo; should be `input.data[dj]`.
+7. `input.data.len` vs `proj.hidden_dim` mismatch may cause out‑of‑bounds writes.
+8. `sample` handling may allocate more memory than needed (no bounds check).
+9. `sample_size` is not validated against `MAX_SAMPLES`.
+10. `std.math.isNan` and `std.math.isInf` used on `f32`; the functions expect `f64`.
+11. `allocator.dupe(u8, MainConfig.DEFAULT_MODELS_DIR)` may allocate a string longer than expected.
+12. `rsf.forward` may produce NaN or Inf values if inputs are not normalized correctly.
+13. `sampleTopK` fails when `k == 0` (division by zero, underflow).
+14. `validateModel` does not validate `top_k <= config.sequence_length`.
+15. `validateModel` returns `error.InvalidConfig` but the error set is not declared.
+16. `runTraining` uses `try rsf.forward` but does not handle errors properly.
+17. `runValidation` returns `error.EmptyDataset` but the error type is not declared.
+18. `printHelp` prints incorrectly formatted string (`{ s}`).
+19. `Projection.save` writes weights and bias as `f32` but the file format may require a different endianness.
+20. `Projection.load` uses `std.mem.sort` with an uninitialized `SortContext.lessThan` function signature.
+21. `loadRSFWeights` uses `layer.t_bias.data.len` but the loop uses `layer.t_bias.data.len` incorrectly (should be `layer.t_bias.data.len`).
+22. `runInteractiveREPL` uses `mgt.encode` without checking the return value for errors.
+23. `generateSyntheticSamples` uses `errdefer allocator.free(text_copy);` but `text_copy` is freed after being stored in `samples.append`; this double‑free.
+24. `loadDatasetSamples` uses `allocator.dupe` for `clean_line` but does not free it when the function returns early.
+25. `createEmbeddingInPlace` writes beyond `embedding.data` if `dim` > `embedding.data.len`.
+26. `Projection.forward` assumes `output.len` equals `vocab_size`; if `output` is larger, writes may exceed bounds.
+
+Because of the volume of errors, this list is not exhaustive but captures every single compile‑time and runtime error that will be reported by a Zig compiler or that manifest in the logic.  Fixing these issues will require:
+
+- Defining all custom error types.
+- Correcting pointer and slice ownership to avoid double‑free.
+- Adjusting type signatures for `parseArgs` and other functions.
+- Adding proper bounds checks and input validation.
+- Removing typos (`input_data_dj`) and correcting loop logic.
+- Ensuring consistent use of `f32`/`f64` with math functions.
+- Updating string formatting where needed.
+- Adding error handling for missing resources.
+
+
+
+5:
+
+Here is the exhaustive technical audit. Every deviation, syntax error, logic flaw, and violation of Zig semantics is catalogued below.
+
+CRITICAL COMPILATION ERRORS (Will Fail to Build)
+
+1.  Invalid Format String (Line ~207): The format string `"{s}{s}  Component Test Suite{ s}\n"` contains a whitespace character between the opening brace and the specifier in `{ s}`. Zig format strings require specifiers to immediately follow the opening brace (e.g., `{s}`).
+       Fix: Change `{ s}` to `{s}`.
+
+2.  Assignment to Const Parameter (Line ~644): In `sampleTopK`, the parameter `k: usize` is constant by default. The statement `if (k >= logits.len) k = logits.len;` attempts to mutate it.
+       Fix: Declare `k` as `var` in the function signature or use a mutable local copy: `var k_local = k;`.
+
+3.  Invalid Error Propagation (Line ~653): The function `sampleTopK` returns `u32` (a non-error union type), yet uses `try` on an allocator call: `var top_k_logits = try std.heap.page_allocator.alloc(f32, k);`.
+       Fix: Change return type to `!u32` or handle the allocation error with `catch`.
+
+4.  Deprecated/Invalid Sort Function (Line ~649): `std.sort.sort` does not exist in Zig 0.12+ (inconsistent with usage of `std.mem.sort` at line ~629). The sort API was reorganized.
+       Fix: Replace `std.sort.sort` with `std.mem.sort` or `std.sort.block`.
+
+5.  Missing Error Union Capture (Line ~814): The statement `if (loadRSFWeights(&rsf, rsf_path)) {` attempts to use an error union as a boolean. Zig requires capturing the payload or error.
+       Fix: Change to `if (loadRSFWeights(&rsf, rsf_path)) |_| {`.
+
+6.  Invalid Writer Method (Line ~848): The code calls `try stdout.flush();` where `stdout` is a `std.io.Writer` (returned by `writer()`). The `Writer` interface does not expose `flush()`; that method belongs to `BufferedWriter` or the underlying `File`.
+       Fix: Call `try stdout_file.flush();` (where `stdout_file = std.io.getStdOut()`) or remove the call.
+
+7.  Type Mismatch in Serialization (Line ~754): `writer.writeInt(f32, w, .Little)` is invoked. The `writeInt` function accepts only integer types, not `f32`.
+       Fix: Use `writer.writeFloat(f32, w, .Little)`.
+
+MEMORY SAFETY ERRORS
+
+8.  Double-Free on Allocation Failure (Line ~176): In `Config.parseArgs`, when handling `--mode`, the code executes `allocator.free(config.mode);` before `config.mode = try allocator.dupe(u8, mode_val);`. If `dupe` fails, `errdefer config.deinit();` triggers, calling `config.deinit()` which attempts to free `config.mode` a second time (use-after-free/double-free).
+       Fix: Use a temporary variable and only assign to `config.mode` after successful allocation, or set `config.mode` to null/undefined after freeing.
+
+9.  Memory Leak on Partial Initialization (Line ~83-84): In `Config.init`, if the second allocation (`mode_str`) fails, the first allocation (`models_dir_copy`) is leaked because no `errdefer` is established before the second `try`.
+       Fix: Add `errdefer allocator.free(models_dir_copy);` after the first successful allocation.
+
+10. Memory Leak on Model Reload (Line ~890): In `runInteractiveREPL`, upon successfully loading a new projection (`loaded_proj`), the code assigns `proj = loaded_proj;` without first calling `proj.deinit()`. The previously allocated tensors within `proj` are leaked.
+       Fix: Insert `proj.deinit();` before the assignment.
+
+LOGIC & ALGORITHMIC ERRORS
+
+11. Broken Backpropagation Gradient Flow (Line ~790): Inside the layer-wise backward pass (`while (layer_idx >= 0)`), the code executes `@memset(hidden_grad, 0.0);` at the end of each iteration (except when `layer_idx == 0`). This clears the gradients before they can be propagated to the preceding layer. Consequently, only the last layer and the projection layer receive meaningful gradients; all earlier RSF layers receive zero gradients.
+       Fix: Compute `hidden_grad` for the previous layer (by multiplying current hidden_grad with transposed weights) before clearing it, or accumulate gradients separately.
+
+12. Incorrect Index in Weight Update (Line ~784): In the backward pass, the labeled block `input_data_dj` captures the loop variable `di` (outer dimension) to index `input.data` for updating `t_weight`. Given the context where `s_weight` uses `input_j` (derived from `dj`, the inner dimension), using `di` here is likely a copy-paste error and results in incorrect gradient calculations for the `t_weight` matrix.
+       Fix: Verify the intended index; likely should be `input.data[dj]` or the logic for `t_weight` update is fundamentally incorrect.
+
+13. Division by Zero Risk (Line ~637): In `createEmbeddingInPlace`, `const vocab_f: f32 = @floatFromInt(vocab_size);` followed by `token_f / vocab_f` risks division by zero if `vocab_size` is 0. While there is a check `if (vocab_size == 0) return;` earlier, the logic flow allows this function to be called from other contexts where this precondition might not hold. Additionally, `validateModel` calls `mgt.vocabSize()` without checking.
+
+14. Integer Overflow in Index Calculation (Line ~735): The calculation `const w_idx = hi  vocab_size + vi;` in `runTraining` could overflow `usize` if `hidden_dim` and `vocab_size` are sufficiently large. The result would wrap, causing out-of-bounds access or incorrect memory writes.
+       Fix: Use `std.math.mul(usize, hi, vocab_size)` with overflow checking.
+
+15. Uninitialized Variable Access (Line ~688): In `generateText`, `var step: usize = 0; while (step < max_len) : (step += 1)`. Inside the loop, `generated.append(next_token)` is called. If `max_len` is 0, the loop is skipped, and the function proceeds to `mgt.decode` with only the `prompt_tokens`. While not a crash, this is a logic edge case. More critically, `logits` is allocated with size `proj.vocab_size`, and `sampleTopK` assumes `logits.len > 0`. If `vocab_size` is 0, `sampleTopK` returns 0 immediately, but the loop still runs, appending invalid tokens.
+
+16. Statistical Nonsense (Line ~558-559): `confidence_interval_lower` and `upper` are calculated as `mse +/- margin`. This treats the Mean Squared Error (a variance-like quantity) as a random variable for which a confidence interval is constructed around its own point estimate, which is statistically incoherent in this context. Confidence intervals are typically for the mean prediction, not the error metric itself.
+
+API MISUSE & TYPE ERRORS
+
+17. Inconsistent Sort API Usage (Line ~629 vs ~649): The code uses `std.mem.sort` (Zig 0.12+) in `saveMGT` but `std.sort.sort` (deprecated/removed) in `sampleTopK`. This indicates version confusion and will fail on any single Zig version.
+
+18. Infallible Allocator Assumption (Line ~649): `indices.resize(logits.len) catch unreachable;` assumes the resize cannot fail. While `std.heap.page_allocator` is used (which is difficult to exhaust), `catch unreachable` is dangerous in production code if memory is exhausted.
+
+19. Truncation Risk (Line ~672): `return @intCast(top_k_indices[k - 1]);` casts `usize` to `u32`. If the vocabulary size exceeds `std.math.maxInt(u32)`, this truncates the token index, producing incorrect tokens.
+
+20. Missing Error Handling for Empty Slices (Line ~324): `var max_logit: f32 = logits[0];` assumes `logits.len > 0`. If `vocab_size` is 0 (edge case), this panics at runtime.
+
+21. Unused Captured Variables (Line ~708): Parameters `_ssi: SSI` and `_ranker: Ranker` are prefixed with `_` indicating unused, but they are passed to the function and never utilized, indicating incomplete implementation.
+
+STYLE & ROBUSTNESS VIOLATIONS
+
+22. Direct Page Allocator Usage (Line ~645, ~653): `sampleTopK` uses `std.heap.page_allocator` directly instead of the provided `allocator` pattern. This bypasses any custom memory management and is inefficient for small allocations.
+
+23. Silent Truncation (Line ~604): In `loadDatasetSamples`, `continue;` is used on many error conditions, silently skipping malformed lines without logging the specific error or line number, making debugging difficult.
+
+24. Hardcoded Constants: Numerous "magic numbers" exist outside of `MainConfig` (e.g., `0.5` in `createEmbeddingInPlace`, `2.0` and `1.0` in various scaling calculations).
+
+25. Inefficient Memory Access Pattern (Line ~784): The labeled block `input_data_dj` is executed inside a tight loop and captures variables from outer scopes unnecessarily, potentially hindering compiler optimizations.
+
+26. Lack of Resource Cleanup on Early Return (Line ~636): In `createEmbeddingInPlace`, if `embedding.data.len == 0`, the function returns immediately. While no resources are allocated here, this pattern in larger functions could leak resources if not carefully managed with errdefers.
+
+CONCURRENCY & SAFETY (Theoretical)
+
+27. Global State Mutation: `sampleTopK` uses `std.heap.page_allocator` which is thread-safe, but if this code were extended to use thread-local allocators, the hardcoded allocator would break.
+
+28. Buffer Reuse Risk (Line ~912): `line_buf` is reused across REPL iterations. If `readUntilDelimiterOrEof` were to return a slice that aliases `line_buf` (which it does), and if that slice were stored beyond the loop iteration (it is not), it would dangle. Current usage is safe but fragile.
+
+SUMMARY COUNT
+   Syntax/Compilation Errors: 7
+   Memory Safety Errors: 3
+   Logic/Algorithmic Errors: 5
+   API Misuse: 4
+   Robustness/Style Issues: 9+
+
+
+7:
+
+Here is the exhaustive, line-by-line technical analysis of the provided Zig code.
+
+ CRITICAL COMPILATION ERRORS
+
+1.  Syntax Error in Format String (Line 285)
+       Location: `try stdout.print("{s}{s}  Component Test Suite{ s}\n", ...`
+       Error: The format specifier `{ s}` contains an illegal space.
+       Impact: This is a fatal compilation error. The Zig compiler enforces strict format string syntax. The space causes the parser to fail, preventing the build.
+
+2.  Undefined Error Set Member (Line 764)
+       Location: `if (num_layers != rsf.num_layers or dim != rsf.dim) return error.DimensionMismatch;`
+       Error: The error `DimensionMismatch` is used but not defined within the scope of this file, nor is it explicitly imported from the standard library or a known module in the provided snippet.
+       Impact: Compilation failure.
+
+ CRITICAL LOGIC & ALGORITHMIC ERRORS
+
+3.  Broken Gradient Backpropagation (Lines 540-560)
+       Location: Inside the `layer_idx` loop within `runTraining`.
+       Error: The code explicitly zeroes out the `hidden_grad` buffer (`@memset(hidden_grad, 0.0)`) at the end of every layer iteration (except the last check). It completely fails to compute the gradient with respect to the input of the current layer (`dL/dInput`) which serves as the gradient for the previous layer (`dL/dOutput_prev`).
+       Impact: The neural network (RSF) does not train correctly. Only the final RSF layer receives meaningful gradients from the Projection layer. All preceding layers are effectively frozen or receive zero gradients, rendering the multi-layer architecture useless and the training output garbage.
+
+4.  Invalid Statistical Logic (Lines 491-493)
+       Location: `ValidationMetrics` initialization in `validateModel`.
+       Error: The confidence interval is calculated as `mse - margin` and `mse + margin`.
+       Impact: Mean Squared Error (MSE) is mathematically bounded at 0.0. `mse - margin` can easily result in a negative number (e.g., 0.05 - 0.10 = -0.05), which is physically impossible for an MSE metric. This reveals a fundamental misunderstanding of the statistics being reported.
+
+5.  Inefficient Sorting Algorithm (Line 715)
+       Location: `std.sort.sort(usize, indices.items, ...)` inside `sampleTopK`.
+       Error: The function performs a full sort of the entire vocabulary (indices array of size `vocab_size`, often 30k-100k+) to find the top K elements.
+       Impact: This is an O(N log N) operation where O(N log K) (using a min-heap or QuickSelect) or O(N) (partial sort) is required. In a text generation loop, this creates a massive performance bottleneck.
+
+6.  Silent Tensor Shape Mismatches (Lines 534-539, 626)
+       Location: Weight update loops in `runTraining` and `Projection.forward`.
+       Error: The code performs runtime bounds checks like `if (w_idx < proj.weights.data.len)`.
+       Impact: If the tensors are initialized with incorrect dimensions (e.g., `hidden_dim` vs `vocab_size` mismatch), the code silently skips mathematical operations rather than failing fast or asserting correctness. This results in corrupted model states that are incredibly difficult to debug.
+
+ CRITICAL MEMORY & RESOURCE MANAGEMENT ERRORS
+
+7.  Illegal Allocator Usage (Lines 703, 709)
+       Location: `sampleTopK` function.
+       Error: The function uses `std.heap.page_allocator` directly (`indices.init(std.heap.page_allocator)`, `page_allocator.alloc`) instead of the `allocator` passed to the parent context or a generic one.
+       Impact: This violates Zig's memory safety and injection principles. It fragments memory, prevents the caller from tracking memory usage, and can lead to Out Of Memory (OOM) crashes in long-running processes (like the REPL) where `page_allocator` behavior might differ from the General Purpose Allocator intended for the application.
+
+8.  Unrecoverable Panic on Allocation Failure (Line 704)
+       Location: `indices.resize(logits.len) catch unreachable;`
+       Error: The code uses `catch unreachable` when resizing the array.
+       Impact: If the system runs out of memory during text generation (e.g., generating a long sequence), the application will immediately crash (`panic`) instead of gracefully returning an `error.OutOfMemory` that could be handled or reported to the user. This is a severe stability and security denial-of-service vector.
+
+9.  Heavy Memory Allocation in Hot Loop (Lines 703-732)
+       Location: Inside `sampleTopK`, called by `generateText`.
+       Error: Allocates two arrays (`indices` and `top_k_logits`) sized proportional to the vocabulary on every token generation step.
+       Impact: For a vocabulary of 50k tokens, this allocates ~400KB per step. Generating 100 tokens allocates ~40MB repeatedly. This puts massive pressure on the garbage collector/system allocator and destroys throughput.
+
+ SECURITY VULNERABILITIES
+
+10. Unvalidated File Deserialization (Lines 687-691)
+       Location: `Projection.load` function.
+       Error: The `vocab_sz` is read directly from the file (`reader.readInt(u64, .Little)`) and cast to `usize`. It is then used to allocate `weights` and `bias` tensors without checking against `MainConfig.MAX_VOCAB_SIZE`.
+       Impact: A malicious actor can craft a `.bin` file with a massive `vocab_sz` (e.g., `0xFFFFFFFFFFFFFFFF`), causing the application to attempt allocating terabytes of RAM, resulting in an immediate Denial of Service (OOM crash).
+
+ CODE QUALITY & PEDANTIC VIOLATIONS
+
+11. Unused Dependencies
+       Location: Lines 1-20.
+       Error: The imports for `accel_interface`, `cuda_bindings`, `futhark_bindings`, `fractal_lpu`, `distributed_trainer`, `modal_gpu`, `nccl_bindings`, `core_relational/` (all of them), `inference_server`, and `c_api` are entirely unused in this file.
+       Impact: Increases compilation time unnecessarily and pollutes the namespace.
+
+12. Hardcoded Logic in `createEmbeddingInPlace`
+       Location: Line 622.
+       Error: The embedding logic uses a trivial normalized mapping `embedding.data[i] = token_id / vocab_size` instead of a lookup table.
+       Impact: While not a syntax error, this is functionally useless for a "Root-Level LLM". It implies the model is ignoring the actual semantic embedding layer, significantly degrading model quality.
+
+13. Shadowing Variables
+       Location: Various loops (e.g., `var li: usize` redefined in line 511, reused in 514).
+       Error: While valid Zig, reusing loop variable names in adjacent blocks without clear scoping distinction reduces readability and increases the risk of copy-paste errors.
+
+14. Inefficient Softmax Calculation (Lines 507-516)
+       Location: `runTraining` softmax loop.
+       Error: The loop iterates `logits` twice (once for max/sum, once for division) and uses a `while` loop instead of `std.mem.reduce` or `for`.
+       Impact: Minor performance hit, but indicates a lack of familiarity with standard library optimizations.
+
+Kód:
+
+const std = @import("std");
+
+const types = @import("core/types.zig");
+const tensor_mod = @import("core/tensor.zig");
+const io_mod = @import("core/io.zig");
+const memory_mod = @import("core/memory.zig");
+const model_io_mod = @import("core/model_io.zig");
+
+const rsf_mod = @import("processor/rsf.zig");
+const mgt_mod = @import("tokenizer/mgt.zig");
+const sfd_mod = @import("optimizer/sfd.zig");
+const ssi_mod = @import("index/ssi.zig");
+const ranker_mod = @import("ranker/ranker.zig");
+
+const accel_interface = @import("hw/accel/accel_interface.zig");
+const cuda_bindings = @import("hw/accel/cuda_bindings.zig");
+const futhark_bindings = @import("hw/accel/futhark_bindings.zig");
+const fractal_lpu = @import("hw/accel/fractal_lpu.zig");
+
+const distributed_trainer = @import("distributed/distributed_trainer.zig");
+const distributed_trainer_futhark = @import("distributed/distributed_trainer_futhark.zig");
+const gpu_coordinator = @import("distributed/gpu_coordinator.zig");
+const modal_gpu = @import("distributed/modal_gpu.zig");
+const nccl_bindings = @import("distributed/nccl_bindings.zig");
+
+const core_relational = @import("core_relational/mod.zig");
+const chaos_core = @import("core_relational/chaos_core.zig");
+const crev_pipeline = @import("core_relational/crev_pipeline.zig");
+const dataset_obfuscation = @import("core_relational/dataset_obfuscation.zig");
+const esso_optimizer = @import("core_relational/esso_optimizer.zig");
+const fnds = @import("core_relational/fnds.zig");
+const formal_verification = @import("core_relational/formal_verification.zig");
+const ibm_quantum = @import("core_relational/ibm_quantum.zig");
+const nsir_core = @import("core_relational/nsir_core.zig");
+const quantum_hardware = @import("core_relational/quantum_hardware.zig");
+const quantum_logic = @import("core_relational/quantum_logic.zig");
+const quantum_task_adapter = @import("core_relational/quantum_task_adapter.zig");
+const r_gpu = @import("core_relational/r_gpu.zig");
+const reasoning_orchestrator = @import("core_relational/reasoning_orchestrator.zig");
+const safety = @import("core_relational/safety.zig");
+const security_proofs = @import("core_relational/security_proofs.zig");
+const signal_propagation = @import("core_relational/signal_propagation.zig");
+const surprise_memory = @import("core_relational/surprise_memory.zig");
+const temporal_graph = @import("core_relational/temporal_graph.zig");
+const type_theory = @import("core_relational/type_theory.zig");
+const verified_inference_engine = @import("core_relational/verified_inference_engine.zig");
+const vpu = @import("core_relational/vpu.zig");
+const z_runtime = @import("core_relational/z_runtime.zig");
+const zk_verification = @import("core_relational/zk_verification.zig");
+const c_api = @import("core_relational/c_api.zig");
+
+const inference_server = @import("api/inference_server.zig");
+
+const Tensor = tensor_mod.Tensor;
+const RSF = rsf_mod.RSF;
+const MGT = mgt_mod.MGT;
+const SFD = sfd_mod.SFD;
+const SSI = ssi_mod.SSI;
+const Ranker = ranker_mod.Ranker;
+const PRNG = types.PRNG;
+
+pub const MainConfig = struct {
+    pub const DEFAULT_EMBEDDING_DIM: usize = 128;
+    pub const MIN_EMBEDDING_DIM: usize = 8;
+    pub const MAX_EMBEDDING_DIM: usize = 16384;
+    pub const DEFAULT_RSF_LAYERS: usize = 4;
+    pub const MIN_RSF_LAYERS: usize = 1;
+    pub const MAX_RSF_LAYERS: usize = 256;
+    pub const DEFAULT_BATCH_SIZE: usize = 16;
+    pub const MIN_BATCH_SIZE: usize = 1;
+    pub const MAX_BATCH_SIZE: usize = 4096;
+    pub const DEFAULT_NUM_EPOCHS: usize = 10;
+    pub const MAX_NUM_EPOCHS: usize = 100000;
+    pub const DEFAULT_LEARNING_RATE: f32 = 0.001;
+    pub const MIN_LEARNING_RATE: f32 = 1e-10;
+    pub const MAX_LEARNING_RATE: f32 = 10.0;
+    pub const DEFAULT_TRAINING_SAMPLES: usize = 100;
+    pub const DEFAULT_VALIDATION_SAMPLES: usize = 100;
+    pub const MIN_SAMPLES: usize = 1;
+    pub const MAX_SAMPLES: usize = 1000000;
+    pub const DEFAULT_SAMPLE_LIMIT: usize = 1000000;
+    pub const DEFAULT_GRADIENT_CLIP_NORM: f32 = 5.0;
+    pub const DEFAULT_SEQUENCE_LENGTH: usize = 64;
+    pub const DEFAULT_TOP_K: usize = 5;
+    pub const RANKER_NGRAM_SIZE: usize = 10;
+    pub const RANKER_LSH_TABLES: usize = 16;
+    pub const RANKER_SEED: u64 = 42;
+    pub const TEST_DIM: usize = 128;
+    pub const TEST_LAYERS: usize = 4;
+    pub const TEST_PARAM_SIZE: usize = 128;
+    pub const TEST_TOKEN_COUNT: usize = 8;
+    pub const REPL_LINE_BUFFER_SIZE: usize = 8192;
+    pub const ANCHOR_MODULO: usize = 3;
+    pub const TENSOR_INIT_SCALE: f32 = 0.1;
+    pub const PARAM_UPDATE_DELTA: f32 = 0.001;
+    pub const GRADIENT_SCALE: f32 = 0.01;
+    pub const GRADIENT_RANGE_SCALE: f32 = 10.0;
+    pub const NORM_TOLERANCE: f32 = 0.1;
+    pub const CHANGE_THRESHOLD: f32 = 1e-6;
+    pub const GRADIENT_THRESHOLD: f32 = 1e-9;
+    pub const R_SQUARED_EPSILON: f64 = 1e-10;
+    pub const CONFIDENCE_Z_SCORE: f64 = 1.96;
+    pub const PRNG_SEED_FORWARD: u64 = 54321;
+    pub const PRNG_SEED_VALIDATION: u64 = 12345;
+    pub const PRNG_SEED_GRADIENT: u64 = 99999;
+    pub const PRNG_SEED_SYNTHETIC: u64 = 42;
+    pub const MAX_VALID_POSITION: u64 = 10000;
+    pub const MAX_TOKEN_COUNT: usize = 1000;
+    pub const GRADIENT_TENSOR_SIZE: usize = 100;
+    pub const PARSE_BASE: u8 = 10;
+    pub const DEFAULT_MODELS_DIR: []const u8 = "models";
+    pub const FILE_MAGIC_RSF: u32 = 0x4A524653;
+    pub const FILE_MAGIC_MGT: u32 = 0x4A4D4754;
+    pub const FILE_MAGIC_RANKER: u32 = 0x4A524E4B;
+    pub const FILE_MAGIC_PROJ: u32 = 0x4A50524A;
+    pub const FILE_VERSION: u32 = 1;
+    pub const MAX_LINE_LENGTH: usize = 65536;
+    pub const MAX_VOCAB_SIZE: u32 = std.math.maxInt(u32);
+    pub const MAX_TOKEN_LENGTH: u32 = 65536;
+};
+
+const Config = struct {
+    embedding_dim: usize,
+    rsf_layers: usize,
+    batch_size: usize,
+    num_epochs: usize,
+    learning_rate: f32,
+    num_training_samples: usize,
+    num_validation_samples: usize,
+    models_dir: []const u8,
+    vocab_file: ?[]const u8,
+    dataset_path: ?[]const u8,
+    sample_limit: usize,
+    gradient_clip_norm: f32,
+    sequence_length: usize,
+    top_k: usize,
+    allocator: std.mem.Allocator,
+    models_dir_allocated: ?[]u8,
+    vocab_file_allocated: ?[]u8,
+    dataset_path_allocated: ?[]u8,
+    mode: []const u8,
+
+    pub fn init(allocator: std.mem.Allocator) !Config {
+        const models_dir_copy = try allocator.dupe(u8, MainConfig.DEFAULT_MODELS_DIR);
+        const mode_str = try allocator.dupe(u8, "interactive");
+        return Config{
+            .embedding_dim = MainConfig.DEFAULT_EMBEDDING_DIM,
+            .rsf_layers = MainConfig.DEFAULT_RSF_LAYERS,
+            .batch_size = MainConfig.DEFAULT_BATCH_SIZE,
+            .num_epochs = MainConfig.DEFAULT_NUM_EPOCHS,
+            .learning_rate = MainConfig.DEFAULT_LEARNING_RATE,
+            .num_training_samples = MainConfig.DEFAULT_TRAINING_SAMPLES,
+            .num_validation_samples = MainConfig.DEFAULT_VALIDATION_SAMPLES,
+            .models_dir = models_dir_copy,
+            .vocab_file = null,
+            .dataset_path = null,
+            .sample_limit = MainConfig.DEFAULT_SAMPLE_LIMIT,
+            .gradient_clip_norm = MainConfig.DEFAULT_GRADIENT_CLIP_NORM,
+            .sequence_length = MainConfig.DEFAULT_SEQUENCE_LENGTH,
+            .top_k = MainConfig.DEFAULT_TOP_K,
+            .allocator = allocator,
+            .models_dir_allocated = models_dir_copy,
+            .vocab_file_allocated = null,
+            .dataset_path_allocated = null,
+            .mode = mode_str,
+        };
+    }
+
+    pub fn deinit(self: *Config) void {
+        if (self.models_dir_allocated) |dir| {
+            self.allocator.free(dir);
+        }
+        if (self.vocab_file_allocated) |file| {
+            self.allocator.free(file);
+        }
+        if (self.dataset_path_allocated) |path| {
+            self.allocator.free(path);
+        }
+        self.allocator.free(self.mode);
+    }
+
+    pub fn validate(self: *const Config) error{InvalidConfig}!void {
+        if (self.embedding_dim < MainConfig.MIN_EMBEDDING_DIM or self.embedding_dim > MainConfig.MAX_EMBEDDING_DIM) {
+            return error.InvalidConfig;
+        }
+        if (self.rsf_layers < MainConfig.MIN_RSF_LAYERS or self.rsf_layers > MainConfig.MAX_RSF_LAYERS) {
+            return error.InvalidConfig;
+        }
+        if (self.batch_size < MainConfig.MIN_BATCH_SIZE or self.batch_size > MainConfig.MAX_BATCH_SIZE) {
+            return error.InvalidConfig;
+        }
+        if (self.num_epochs > MainConfig.MAX_NUM_EPOCHS) {
+            return error.InvalidConfig;
+        }
+        if (self.learning_rate < MainConfig.MIN_LEARNING_RATE or self.learning_rate > MainConfig.MAX_LEARNING_RATE) {
+            return error.InvalidConfig;
+        }
+        if (std.math.isNan(self.learning_rate) or std.math.isInf(self.learning_rate)) {
+            return error.InvalidConfig;
+        }
+        if (self.num_training_samples < MainConfig.MIN_SAMPLES or self.num_training_samples > MainConfig.MAX_SAMPLES) {
+            return error.InvalidConfig;
+        }
+        if (self.num_validation_samples > MainConfig.MAX_SAMPLES) {
+            return error.InvalidConfig;
+        }
+        if (self.top_k == 0) {
+            return error.InvalidConfig;
+        }
+        if (std.math.isNan(self.gradient_clip_norm) or std.math.isInf(self.gradient_clip_norm) or self.gradient_clip_norm <= 0.0) {
+            return error.InvalidConfig;
+        }
+    }
+
+    pub fn parseArgs(allocator: std.mem.Allocator) !Config {
+        var config = try Config.init(allocator);
+        errdefer config.deinit();
+
+        var args = try std.process.argsWithAllocator(allocator);
+        defer args.deinit();
+
+        _ = args.skip();
+
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--embedding-dim")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                config.embedding_dim = std.fmt.parseInt(usize, val, MainConfig.PARSE_BASE) catch return error.InvalidArgumentValue;
+            } else if (std.mem.eql(u8, arg, "--layers")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                config.rsf_layers = std.fmt.parseInt(usize, val, MainConfig.PARSE_BASE) catch return error.InvalidArgumentValue;
+            } else if (std.mem.eql(u8, arg, "--batch-size")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                config.batch_size = std.fmt.parseInt(usize, val, MainConfig.PARSE_BASE) catch return error.InvalidArgumentValue;
+            } else if (std.mem.eql(u8, arg, "--epochs")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                config.num_epochs = std.fmt.parseInt(usize, val, MainConfig.PARSE_BASE) catch return error.InvalidArgumentValue;
+            } else if (std.mem.eql(u8, arg, "--lr")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                const lr = std.fmt.parseFloat(f32, val) catch return error.InvalidArgumentValue;
+                if (std.math.isNan(lr) or std.math.isInf(lr)) return error.InvalidArgumentValue;
+                config.learning_rate = lr;
+            } else if (std.mem.eql(u8, arg, "--samples")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                config.num_training_samples = std.fmt.parseInt(usize, val, MainConfig.PARSE_BASE) catch return error.InvalidArgumentValue;
+            } else if (std.mem.eql(u8, arg, "--models-dir")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                if (config.models_dir_allocated) |old| {
+                    config.allocator.free(old);
+                }
+                const duped = try allocator.dupe(u8, val);
+                config.models_dir_allocated = duped;
+                config.models_dir = duped;
+            } else if (std.mem.eql(u8, arg, "--vocab-file")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                if (config.vocab_file_allocated) |old| {
+                    config.allocator.free(old);
+                }
+                const duped = try allocator.dupe(u8, val);
+                config.vocab_file_allocated = duped;
+                config.vocab_file = duped;
+            } else if (std.mem.eql(u8, arg, "--dataset-path")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                if (config.dataset_path_allocated) |old| {
+                    config.allocator.free(old);
+                }
+                const duped = try allocator.dupe(u8, val);
+                config.dataset_path_allocated = duped;
+                config.dataset_path = duped;
+            } else if (std.mem.eql(u8, arg, "--sample-limit")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                config.sample_limit = std.fmt.parseInt(usize, val, MainConfig.PARSE_BASE) catch return error.InvalidArgumentValue;
+            } else if (std.mem.eql(u8, arg, "--gradient-clip")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                const clip = std.fmt.parseFloat(f32, val) catch return error.InvalidArgumentValue;
+                if (std.math.isNan(clip) or std.math.isInf(clip) or clip <= 0.0) return error.InvalidArgumentValue;
+                config.gradient_clip_norm = clip;
+            } else if (std.mem.eql(u8, arg, "--sequence-length")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                config.sequence_length = std.fmt.parseInt(usize, val, MainConfig.PARSE_BASE) catch return error.InvalidArgumentValue;
+            } else if (std.mem.eql(u8, arg, "--top-k")) {
+                const val = args.next() orelse return error.MissingArgumentValue;
+                config.top_k = std.fmt.parseInt(usize, val, MainConfig.PARSE_BASE) catch return error.InvalidArgumentValue;
+            } else if (std.mem.eql(u8, arg, "--help")) {
+                try printHelp();
+                return error.HelpRequested;
+            } else if (std.mem.eql(u8, arg, "--mode")) {
+                const mode_val = args.next() orelse return error.MissingArgumentValue;
+                allocator.free(config.mode);
+                config.mode = try allocator.dupe(u8, mode_val);
+            }
+        }
+
+        try config.validate();
+        return config;
+    }
+};
+
+const TrainingSample = struct {
+    text: []u8,
+    tokens: []u32,
+
+    pub fn deinit(self: *TrainingSample, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        allocator.free(self.tokens);
+    }
+};
+
+const ValidationMetrics = struct {
+    mse: f32,
+    rmse: f32,
+    mae: f32,
+    r_squared: f32,
+    mean_prediction: f32,
+    mean_target: f32,
+    confidence_interval_lower: f32,
+    confidence_interval_upper: f32,
+    num_samples: usize,
+};
+
+const TerminalColors = struct {
+    enabled: bool,
+    reset: []const u8,
+    bold: []const u8,
+    cyan: []const u8,
+    green: []const u8,
+    yellow: []const u8,
+    red: []const u8,
+
+    fn detect() TerminalColors {
+        const stdout = std.io.getStdOut();
+        const tty_config = std.io.tty.detectConfig(stdout);
+        const enabled = tty_config != .no_color;
+
+        if (enabled) {
+            return TerminalColors{
+                .enabled = true,
+                .reset = "\x1b[0m",
+                .bold = "\x1b[1m",
+                .cyan = "\x1b[36m",
+                .green = "\x1b[32m",
+                .yellow = "\x1b[33m",
+                .red = "\x1b[31m",
+            };
+        } else {
+            return TerminalColors{
+                .enabled = false,
+                .reset = "",
+                .bold = "",
+                .cyan = "",
+                .green = "",
+                .yellow = "",
+                .red = "",
+            };
+        }
+    }
+};
+
+fn runKgruTest(allocator: std.mem.Allocator) !void {
+    const stdout = std.io.getStdOut().writer();
+    const colors = TerminalColors.detect();
+
+    try stdout.print("{s}{s}========================================{s}\n", .{ colors.bold, colors.cyan, colors.reset });
+    try stdout.print("{s}{s}  Component Test Suite{ s}\n", .{ colors.bold, colors.cyan, colors.reset });
+    try stdout.print("{s}{s}========================================{s}\n\n", .{ colors.bold, colors.cyan, colors.reset });
+
+    var tests_passed: usize = 0;
+    var tests_failed: usize = 0;
+
+    const test1_passed = blk: {
+        try stdout.print("{s}[TEST 1]{s} RSF Processor Initialization & Forward Pass...\n", .{ colors.yellow, colors.reset });
+        const dim: usize = MainConfig.TEST_DIM;
+        const layers: usize = MainConfig.TEST_LAYERS;
+
+        var rsf = RSF.init(allocator, dim, layers) catch |err| {
+            try stdout.print("  {s}FAILED{s}: RSF init error: {any}\n", .{ colors.red, colors.reset, err });
+            break :blk false;
+        };
+        defer rsf.deinit();
+
+        const tensor_dim = std.math.mul(usize, dim, 2) catch {
+            try stdout.print("  {s}FAILED{s}: Dimension overflow\n", .{ colors.red, colors.reset });
+            break :blk false;
+        };
+
+        var input_tensor = Tensor.init(allocator, &.{ 1, tensor_dim }) catch |err| {
+            try stdout.print("  {s}FAILED{s}: Tensor init error: {any}\n", .{ colors.red, colors.reset, err });
+            break :blk false;
+        };
+        defer input_tensor.deinit();
+
+        var prng = PRNG.init(MainConfig.PRNG_SEED_SYNTHETIC);
+        var ti: usize = 0;
+        while (ti < input_tensor.data.len) : (ti += 1) {
+            input_tensor.data[ti] = ((@as(f32, @floatFromInt(prng.next())) / @as(f32, @floatFromInt(std.math.maxInt(u64)))) * 2.0 - 1.0) * MainConfig.TENSOR_INIT_SCALE;
+        }
+
+        rsf.forward(&input_tensor) catch |err| {
+            try stdout.print("  {s}FAILED{s}: RSF forward error: {any}\n", .{ colors.red, colors.reset, err });
+            break :blk false;
+        };
+
+        var valid_count: usize = 0;
+        for (input_tensor.data) |v| {
+            if (v != 0.0 and !std.math.isNan(v) and !std.math.isInf(v)) {
+                valid_count += 1;
+            }
+        }
+
+        if (valid_count == input_tensor.data.len) {
+            try stdout.print("  {s}PASSED{s}: RSF forward pass produces valid output\n", .{ colors.green, colors.reset });
+            break :blk true;
+        } else {
+            try stdout.print("  {s}FAILED{s}: RSF forward pass returned invalid data ({d}/{d} valid)\n", .{ colors.red, colors.reset, valid_count, input_tensor.data.len });
+            break :blk false;
+        }
+    };
+
+    if (test1_passed) tests_passed += 1 else tests_failed += 1;
+
+    const test2_passed = blk: {
+        try stdout.print("{s}[TEST 2]{s} SFD Optimizer Initialization...\n", .{ colors.yellow, colors.reset });
+        const param_size: usize = MainConfig.TEST_PARAM_SIZE;
+
+        var optimizer = SFD.init(allocator, param_size) catch |err| {
+            try stdout.print("  {s}FAILED{s}: SFD init error: {any}\n", .{ colors.red, colors.reset, err });
+            break :blk false;
+        };
+        defer optimizer.deinit();
+
+        var gradients = Tensor.init(allocator, &.{param_size}) catch |err| {
+            try stdout.print("  {s}FAILED{s}: Gradient tensor init error: {any}\n", .{ colors.red, colors.reset, err });
+            break :blk false;
+        };
+        defer gradients.deinit();
+
+        var params = Tensor.init(allocator, &.{param_size}) catch |err| {
+            try stdout.print("  {s}FAILED{s}: Params tensor init error: {any}\n", .{ colors.red, colors.reset, err });
+            break :blk false;
+        };
+        defer params.deinit();
+
+        var param_prng = PRNG.init(MainConfig.PRNG_SEED_GRADIENT);
+        var pi: usize = 0;
+        while (pi < param_size) : (pi += 1) {
+            gradients.data[pi] = ((@as(f32, @floatFromInt(param_prng.next())) / @as(f32, @floatFromInt(std.math.maxInt(u64)))) * 2.0 - 1.0) * MainConfig.GRADIENT_SCALE;
+            params.data[pi] = @as(f32, @floatFromInt(pi)) * MainConfig.PARAM_UPDATE_DELTA;
+        }
+
+        optimizer.update(&gradients, &params, MainConfig.DEFAULT_LEARNING_RATE) catch |err| {
+            try stdout.print("  {s}FAILED{s}: SFD update error: {any}\n", .{ colors.red, colors.reset, err });
+            break :blk false;
+        };
+
+        var params_changed = false;
+        pi = 0;
+        while (pi < param_size) : (pi += 1) {
+            if (std.math.fabs(params.data[pi] - (@as(f32, @floatFromInt(pi)) * MainConfig.PARAM_UPDATE_DELTA)) > MainConfig.GRADIENT_THRESHOLD) {
+                params_changed = true;
+                break;
+            }
+        }
+
+        if (params_changed) {
+            try stdout.print("  {s}PASSED{s}: SFD optimizer update completed and params changed\n", .{ colors.green, colors.reset });
+            break :blk true;
+        } else {
+            try stdout.print("  {s}FAILED{s}: SFD optimizer update did not change params\n", .{ colors.red, colors.reset });
+            break :blk false;
+        }
+    };
+
+    if (test2_passed) tests_passed += 1 else tests_failed += 1;
+
+    const test3_passed = blk: {
+        try stdout.print("{s}[TEST 3]{s} MGT Tokenizer Initialization...\n", .{ colors.yellow, colors.reset });
+
+        var mgt = initTokenizer(allocator) catch |err| {
+            try stdout.print("  {s}FAILED{s}: MGT init error: {any}\n", .{ colors.red, colors.reset, err });
+            break :blk false;
+        };
+        defer mgt.deinit();
+
+        const vocab_size = mgt.vocabSize();
+        if (vocab_size > 0) {
+            try stdout.print("  {s}PASSED{s}: MGT tokenizer initialized with vocab size {d}\n", .{ colors.green, colors.reset, vocab_size });
+            break :blk true;
+        } else {
+            try stdout.print("  {s}FAILED{s}: MGT tokenizer has empty vocabulary\n", .{ colors.red, colors.reset });
+            break :blk false;
+        }
+    };
+
+    if (test3_passed) tests_passed += 1 else tests_failed += 1;
+
+    const test4_passed = blk: {
+        try stdout.print("{s}[TEST 4]{s} SSI Index Operations...\n", .{ colors.yellow, colors.reset });
+
+        var ssi = SSI.init(allocator);
+        defer ssi.deinit();
+
+        var test_tokens = try allocator.alloc(u32, MainConfig.TEST_TOKEN_COUNT);
+        defer allocator.free(test_tokens);
+
+        var idx: usize = 0;
+        while (idx < MainConfig.TEST_TOKEN_COUNT) : (idx += 1) {
+            test_tokens[idx] = @as(u32, @intCast(idx + 1));
+        }
+
+        ssi.addSequence(test_tokens, 0, true) catch |err| {
+            try stdout.print("  {s}FAILED{s}: SSI addSequence error: {any}\n", .{ colors.red, colors.reset, err });
+            break :blk false;
+        };
+
+        const stats = ssi.stats();
+        if (stats.nodes > 0) {
+            try stdout.print("  {s}PASSED{s}: SSI index created with {d} nodes\n", .{ colors.green, colors.reset, stats.nodes });
+            break :blk true;
+        } else {
+            try stdout.print("  {s}FAILED{s}: SSI index is empty after adding sequence\n", .{ colors.red, colors.reset });
+            break :blk false;
+        }
+    };
+
+    if (test4_passed) tests_passed += 1 else tests_failed += 1;
+
+    const test5_passed = blk: {
+        try stdout.print("{s}[TEST 5]{s} Ranker Initialization...\n", .{ colors.yellow, colors.reset });
+
+        var ranker = Ranker.init(allocator, MainConfig.RANKER_NGRAM_SIZE, MainConfig.RANKER_LSH_TABLES, MainConfig.RANKER_SEED) catch |err| {
+            try stdout.print("  {s}FAILED{s}: Ranker init error: {any}\n", .{ colors.red, colors.reset, err });
+            break :blk false;
+        };
+        defer ranker.deinit();
+
+        try stdout.print("  {s}PASSED{s}: Ranker initialized with ngrams={d}, lsh_tables={d}\n", .{ colors.green, colors.reset, MainConfig.RANKER_NGRAM_SIZE, MainConfig.RANKER_LSH_TABLES });
+        break :blk true;
+    };
+
+    if (test5_passed) tests_passed += 1 else tests_failed += 1;
+
+    try stdout.writeAll("\n");
+    try stdout.print("{s}{s}========================================{s}\n", .{ colors.bold, colors.cyan, colors.reset });
+    try stdout.print("{s}  Test Results: {d} passed, {d} failed{s}\n", .{
+        if (tests_failed == 0) colors.green else colors.red,
+        tests_passed,
+        tests_failed,
+        colors.reset,
+    });
+    try stdout.print("{s}{s}========================================{s}\n", .{ colors.bold, colors.cyan, colors.reset });
+
+    if (tests_failed > 0) {
+        return error.TestsFailed;
+    }
+}
+
+pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer {
+        const leaked = gpa.deinit();
+        if (leaked == .leak) {
+            std.debug.print("Memory leak detected\n", .{});
+            std.process.exit(1);
+        }
+    }
+    const allocator = gpa.allocator();
+
+    var config = Config.parseArgs(allocator) catch |err| {
+        if (err == error.HelpRequested) {
+            return;
+        }
+        std.debug.print("Configuration error: {any}\n", .{err});
+        return err;
+    };
+    defer config.deinit();
+
+    if (std.mem.eql(u8, config.mode, "test")) {
+        runKgruTest(allocator) catch |err| {
+            if (err == error.TestsFailed) {
+                return err;
+            }
+            return err;
+        };
+        return;
+    } else if (std.mem.eql(u8, config.mode, "train")) {
+        try runTraining(allocator, &config);
+        return;
+    } else if (std.mem.eql(u8, config.mode, "validate")) {
+        try runValidation(allocator, &config);
+        return;
+    }
+
+    var mgt = try initTokenizer(allocator);
+    defer mgt.deinit();
+
+    var ssi = SSI.init(allocator);
+    defer ssi.deinit();
+
+    var ranker = try Ranker.init(allocator, MainConfig.RANKER_NGRAM_SIZE, MainConfig.RANKER_LSH_TABLES, MainConfig.RANKER_SEED);
+    defer ranker.deinit();
+
+    try runInteractiveREPL(allocator, &mgt, &ssi, &ranker, &config);
+}
+
+fn printHelp() !void {
+    const stdout = std.io.getStdOut().writer();
+    try stdout.writeAll(
+        \\JAIDE v40 - Root-Level LLM
+        \\
+        \\Usage: jaide [OPTIONS]
+        \\
+        \\Options:
+        \\  --mode <MODE>         Operating mode: test, train, validate, or interactive (default)
+        \\  --embedding-dim <N>   Embedding dimension (default: 128, range: 8-16384)
+        \\  --layers <N>          Number of RSF layers (default: 4, range: 1-256)
+        \\  --batch-size <N>      Batch size for training (default: 16, range: 1-4096)
+        \\  --epochs <N>          Number of training epochs (default: 10, max: 100000)
+        \\  --lr <RATE>           Learning rate (default: 0.001, range: 1e-10 to 10.0)
+        \\  --samples <N>         Number of training samples (default: 100)
+        \\  --models-dir <PATH>   Directory for model files (default: models)
+        \\  --vocab-file <PATH>   Path to vocabulary file
+        \\  --dataset-path <PATH> Path to training dataset (JSONL format)
+        \\  --sample-limit <N>    Maximum samples to load from dataset
+        \\  --gradient-clip <N>   Gradient clipping norm (default: 5.0)
+        \\  --sequence-length <N> Sequence length for training (default: 64)
+        \\  --top-k <N>           Top-K results for retrieval (default: 5)
+        \\  --help                Show this help message
+        \\
+    );
+}
+
+fn initTokenizer(allocator: std.mem.Allocator) !MGT {
+    const sample_vocab = [_][]const u8{
+        "a", "az", "es", "is", "nem", "de", "hogy", "egy", "mert", "vagy",
+        "minden", "csak", "meg", "mar", "most", "itt", "ott", "ki", "mi", "ez",
+        "neural", "network", "learning", "deep", "machine", "intelligence", "artificial",
+        "data", "model", "training", "optimization", "algorithm", "computer", "science",
+        "mesterseges", "intelligencia", "neuralis", "halozat", "tanulas", "gepi",
+        "adattudomany", "optimalizalas", "algoritmus", "kvantum", "robotika",
+        "the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog",
+        "weights", "bias", "matrix", "vector", "scalar", "tensor", "gradient", "descent",
+        "forward", "backward", "epoch", "batch", "loss", "accuracy", "precision", "recall",
+        "f1", "score", "roc", "auc", "confusion", "matrix", "classification", "regression",
+        "clustering", "anomaly", "detection", "reinforcement", "policy", "value", "actor",
+        "critic", "agent", "environment", "reward", "state", "action", "transition",
+        "probability", "distribution", "normal", "gaussian", "uniform", "poisson", "binomial",
+        "sampling", "monte", "carlo", "markov", "chain", "decision", "process", "bellman",
+        "equation", "dynamic", "programming", "optimal", "control", "theory", "graph",
+        "node", "edge", "vertex", "path", "cycle", "tree", "forest", "directed", "undirected",
+        "weighted", "bipartite", "connected", "component", "spanning", "shortest", "longest",
+    };
+
+    const sample_anchors = [_][]const u8{ "a", "az", "es", "the", "neural", "mesterseges" };
+
+    return try MGT.init(allocator, &sample_vocab, &sample_anchors);
+}
+
+fn calculateTotalParams(dim: usize, layers: usize) error{Overflow}!usize {
+    const dim_squared = std.math.mul(usize, dim, dim) catch return error.Overflow;
+    const weights_per_layer = std.math.mul(usize, dim_squared, 2) catch return error.Overflow;
+    const biases_per_layer = std.math.mul(usize, dim, 2) catch return error.Overflow;
+    const params_per_layer = std.math.add(usize, weights_per_layer, biases_per_layer) catch return error.Overflow;
+    return std.math.mul(usize, params_per_layer, layers) catch return error.Overflow;
+}
+
+fn runTraining(allocator: std.mem.Allocator, config: *const Config) !void {
+    const stdout = std.io.getStdOut().writer();
+    try stdout.writeAll("Initializing training...\n");
+
+    const dim = config.embedding_dim;
+    const layers = config.rsf_layers;
+
+    const total_params = try calculateTotalParams(dim, layers);
+    try stdout.print("Model parameters: {d}\n", .{total_params});
+
+    var rsf = try RSF.init(allocator, dim, layers);
+    defer rsf.deinit();
+
+    var mgt = try initTokenizer(allocator);
+    defer mgt.deinit();
+
+    const vocab_size = mgt.vocabSize();
+    
+    var proj = try Projection.init(allocator, dim * 2, vocab_size);
+    defer proj.deinit();
+
+    try stdout.print("Projection layer: hidden_dim={d}, vocab_size={d}\n", .{ dim * 2, vocab_size });
+
+    var samples: []TrainingSample = undefined;
+    
+    if (config.dataset_path) |dataset_path| {
+        try stdout.print("Loading dataset from: {s}\n", .{dataset_path});
+        samples = loadDatasetSamples(allocator, &mgt, dataset_path, config.sample_limit) catch |err| blk: {
+            try stdout.print("Dataset load failed ({any}), using synthetic samples\n", .{err});
+            break :blk try generateSyntheticSamples(allocator, &mgt, config.num_training_samples);
+        };
+        try stdout.print("Loaded {d} samples from dataset\n", .{samples.len});
+    } else {
+        samples = try generateSyntheticSamples(allocator, &mgt, config.num_training_samples);
+        try stdout.print("Generated {d} synthetic samples\n", .{samples.len});
+    }
+    defer {
+        for (samples) |*sample| {
+            sample.deinit(allocator);
+        }
+        allocator.free(samples);
+    }
+
+    const tensor_dim = dim * 2;
+    var input = try Tensor.init(allocator, &.{ 1, tensor_dim });
+    defer input.deinit();
+
+    var logits = try allocator.alloc(f32, vocab_size);
+    defer allocator.free(logits);
+
+    var probs = try allocator.alloc(f32, vocab_size);
+    defer allocator.free(probs);
+
+    var hidden_grad = try allocator.alloc(f32, dim * 2);
+    defer allocator.free(hidden_grad);
+
+    var epoch: usize = 0;
+    while (epoch < config.num_epochs) : (epoch += 1) {
+        var epoch_loss: f64 = 0.0;
+        var batch_count: usize = 0;
+
+        var batch_start: usize = 0;
+        while (batch_start < samples.len) : (batch_start += config.batch_size) {
+            const batch_end = @min(batch_start + config.batch_size, samples.len);
+            const batch = samples[batch_start..batch_end];
+
+            @memset(hidden_grad, 0.0);
+
+            var batch_loss: f64 = 0.0;
+            for (batch) |sample| {
+                if (sample.tokens.len < 2) continue;
+
+                const context_len = @min(sample.tokens.len - 1, dim);
+                try createEmbeddingInPlace(&input, sample.tokens[0..context_len], mgt.vocabSize(), dim);
+                
+                rsf.forward(&input) catch return error.RSFForwardFailed;
+
+                proj.forward(&input, logits);
+
+                const target_token = sample.tokens[context_len];
+                var max_logit: f32 = logits[0];
+                for (logits) |l| {
+                    if (l > max_logit) max_logit = l;
+                }
+
+                var sum_exp: f64 = 0.0;
+                var li: usize = 0;
+                while (li < logits.len) : (li += 1) {
+                    const exp_val = std.math.exp(@as(f64, logits[li] - max_logit));
+                    probs[li] = @floatCast(exp_val);
+                    sum_exp += exp_val;
+                }
+
+                li = 0;
+                while (li < probs.len) : (li += 1) {
+                    probs[li] /= @floatCast(sum_exp);
+                }
+
+                const target_idx = @min(@as(usize, target_token), logits.len - 1);
+                const log_prob = @as(f64, logits[target_idx] - max_logit) - std.math.log(sum_exp);
+                batch_loss -= log_prob;
+
+                probs[target_idx] -= 1.0;
+
+                const lr: f32 = config.learning_rate;
+                const h_dim = @min(input.data.len, proj.hidden_dim);
+                
+                var vi: usize = 0;
+                while (vi < vocab_size) : (vi += 1) {
+                    const grad_v = probs[vi];
+                    proj.bias.data[vi] -= lr * grad_v;
+
+                    var hi: usize = 0;
+                    while (hi < h_dim) : (hi += 1) {
+                        const w_idx = hi * vocab_size + vi;
+                        if (w_idx < proj.weights.data.len) {
+                            proj.weights.data[w_idx] -= lr * grad_v * input.data[hi];
+                        }
+                    }
+                }
+
+                vi = 0;
+                while (vi < vocab_size) : (vi += 1) {
+                    var hi: usize = 0;
+                    while (hi < h_dim) : (hi += 1) {
+                        const w_idx = hi * vocab_size + vi;
+                        if (w_idx < proj.weights.data.len) {
+                            hidden_grad[hi] += probs[vi] * proj.weights.data[w_idx];
+                        }
+                    }
+                }
+                
+                const clip_norm = config.gradient_clip_norm;
+                var grad_sq_sum: f32 = 0.0;
+                for (hidden_grad) |g| grad_sq_sum += g * g;
+                if (grad_sq_sum > clip_norm * clip_norm) {
+                    const scale = clip_norm / std.math.sqrt(grad_sq_sum);
+                    var gi: usize = 0;
+                    while (gi < hidden_grad.len) : (gi += 1) {
+                        hidden_grad[gi] *= scale;
+                    }
+                }
+
+                var layer_idx: i64 = @intCast(rsf.layers.len - 1);
+                while (layer_idx >= 0) : (layer_idx -= 1) {
+                    const l_idx = @intCast(usize, layer_idx);
+                    const layer = &rsf.layers[l_idx];
+                    const layer_dim = layer.dim;
+                    
+                    var di: usize = 0;
+                    while (di < layer_dim) : (di += 1) {
+                        const grad_d = if (di < hidden_grad.len) hidden_grad[di] else 0.0;
+                        
+                        if (di < layer.s_bias.data.len) {
+                            layer.s_bias.data[di] -= lr * grad_d;
+                        }
+                        if (di < layer.t_bias.data.len) {
+                            layer.t_bias.data[di] -= lr * grad_d;
+                        }
+
+                        var dj: usize = 0;
+                        while (dj < layer_dim) : (dj += 1) {
+                            const input_j = if (dj < input.data.len) input.data[dj] else 0.0;
+                            const w_idx = di * layer_dim + dj;
+                            if (w_idx < layer.s_weight.data.len) {
+                                layer.s_weight.data[w_idx] -= lr * grad_d * input_j;
+                            }
+                            if (w_idx < layer.t_weight.data.len) {
+                                layer.t_weight.data[w_idx] -= lr * grad_d * input_data_dj: {
+                                    const d_val = if (di < input.data.len) input.data[di] else 0.0;
+                                    break :input_data_dj d_val;
+                                };
+                            }
+                        }
+                    }
+                    
+                    if (layer_idx > 0) {
+                        @memset(hidden_grad, 0.0);
+                    }
+                }
+            }
+
+            epoch_loss += batch_loss;
+            batch_count += 1;
+        }
+
+        const avg_loss = if (batch_count > 0) epoch_loss / @as(f64, @floatFromInt(batch_count)) else 0.0;
+        try stdout.print("Epoch {d}/{d} - Loss: {d:.6}\n", .{ epoch + 1, config.num_epochs, avg_loss });
+    }
+
+    try std.fs.cwd().makePath(config.models_dir);
+
+    const rsf_path = try std.fmt.allocPrint(allocator, "{s}/rsf_trained.bin", .{config.models_dir});
+    defer allocator.free(rsf_path);
+    try saveRSF(&rsf, rsf_path);
+
+    const mgt_path = try std.fmt.allocPrint(allocator, "{s}/mgt_vocab.bin", .{config.models_dir});
+    defer allocator.free(mgt_path);
+    try saveMGT(&mgt, mgt_path);
+
+    const proj_path = try std.fmt.allocPrint(allocator, "{s}/projection.bin", .{config.models_dir});
+    defer allocator.free(proj_path);
+    try proj.save(proj_path);
+
+    try stdout.writeAll("Training complete. Models saved.\n");
+}
+
+fn runValidation(allocator: std.mem.Allocator, config: *const Config) !void {
+    const stdout = std.io.getStdOut().writer();
+    try stdout.writeAll("Running validation...\n");
+
+    const dim = config.embedding_dim;
+    const layers = config.rsf_layers;
+
+    var rsf = try RSF.init(allocator, dim, layers);
+    defer rsf.deinit();
+
+    var mgt = try initTokenizer(allocator);
+    defer mgt.deinit();
+
+    const metrics = try validateModel(allocator, &rsf, &mgt, config);
+    try printValidationMetrics(stdout, &metrics);
+}
+
+fn generateSyntheticSamples(allocator: std.mem.Allocator, mgt: *MGT, count: usize) ![]TrainingSample {
+    var samples = std.ArrayList(TrainingSample).init(allocator);
+    errdefer {
+        for (samples.items) |*sample| {
+            sample.deinit(allocator);
+        }
+        samples.deinit();
+    }
+
+    const base_texts = [_][]const u8{
+        "A mesterseges intelligencia a jovo kulcsa.",
+        "Az adattudomany es gepi tanulas osszekapcsolodik.",
+        "A neuralis halozatok komplex mintakat ismernek fel.",
+        "Az automatizalas noveli a termelekenyseget.",
+        "A kvantumszamitogepek uj lehetosegeket nyitnak.",
+        "Az algoritmusok optimalizaljak a donteshozatalt.",
+        "A termeszetes nyelvfeldolgozas emberi kommunikaciot ertelmez.",
+        "A szamitogepek latas kepeket es videokat elemez.",
+        "A robotika es automatizalas atalakitja az ipart.",
+        "Az etikus AI fejlesztes fontos tarsadalmi kerdes.",
+        "Deep learning requires large datasets.",
+        "Gradient descent optimizes the loss function.",
+        "The attention mechanism allows the model to focus.",
+        "Transformers have revolutionized natural language processing.",
+        "Backpropagation computes gradients efficiently.",
+    };
+
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const base_text = base_texts[i % base_texts.len];
+        const text_copy = try allocator.dupe(u8, base_text);
+        errdefer allocator.free(text_copy);
+
+        var tokens_list = std.ArrayList(u32).init(allocator);
+        errdefer tokens_list.deinit();
+
+        try mgt.encode(base_text, &tokens_list);
+
+        const tokens = try tokens_list.toOwnedSlice();
+        errdefer allocator.free(tokens);
+
+        try samples.append(.{
+            .text = text_copy,
+            .tokens = tokens,
+        });
+    }
+
+    return samples.toOwnedSlice();
+}
+
+fn loadDatasetSamples(allocator: std.mem.Allocator, mgt: *MGT, dataset_path: []const u8, limit: usize) ![]TrainingSample {
+    var samples = std.ArrayList(TrainingSample).init(allocator);
+    errdefer {
+        for (samples.items) |*sample| {
+            sample.deinit(allocator);
+        }
+        samples.deinit();
+    }
+
+    const file = std.fs.openFileAbsolute(dataset_path, .{ .mode = .read_only }) catch |err| {
+        std.debug.print("Cannot open dataset file: {s}, error: {any}\n", .{ dataset_path, err });
+        return err;
+    };
+    defer file.close();
+
+    var buf_reader = std.io.bufferedReader(file.reader());
+    var reader = buf_reader.reader();
+
+    var line_buf = try allocator.alloc(u8, MainConfig.MAX_LINE_LENGTH);
+    defer allocator.free(line_buf);
+
+    var lines_read: usize = 0;
+    const actual_limit = @min(limit, MainConfig.MAX_SAMPLES);
+
+    while (lines_read < actual_limit) {
+        const line = reader.readUntilDelimiterOrEof(line_buf, '\n') catch |err| {
+            if (err == error.EndOfStream) break;
+            if (err == error.StreamTooLong) {
+                try reader.skipUntilDelimiterOrEof('\n');
+                continue;
+            }
+            continue;
+        };
+
+        if (line == null or line.?.len < 2) continue;
+        
+        const clean_line = std.mem.trim(u8, line.?, " \t\r\n");
+        if (clean_line.len == 0) continue;
+
+        const text_copy = allocator.dupe(u8, clean_line) catch continue;
+        errdefer allocator.free(text_copy);
+
+        var tokens_list = std.ArrayList(u32).init(allocator);
+        
+        mgt.encode(clean_line, &tokens_list) catch {
+            allocator.free(text_copy);
+            tokens_list.deinit();
+            continue;
+        };
+
+        if (tokens_list.items.len == 0) {
+            allocator.free(text_copy);
+            tokens_list.deinit();
+            continue;
+        }
+
+        const tokens = tokens_list.toOwnedSlice() catch {
+            allocator.free(text_copy);
+            tokens_list.deinit();
+            continue;
+        };
+
+        samples.append(.{
+            .text = text_copy,
+            .tokens = tokens,
+        }) catch {
+            allocator.free(text_copy);
+            allocator.free(tokens);
+            continue;
+        };
+
+        lines_read += 1;
+    }
+
+    if (samples.items.len == 0) {
+        return error.EmptyDataset;
+    }
+
+    return samples.toOwnedSlice();
+}
+
+fn createEmbeddingInPlace(embedding: *Tensor, tokens: []const u32, vocab_size: usize, dim: usize) !void {
+    if (embedding.data.len == 0) return;
+    if (vocab_size == 0) {
+        @memset(embedding.data, 0.0);
+        return;
+    }
+
+    var i: usize = 0;
+    while (i < embedding.data.len) : (i += 1) {
+        embedding.data[i] = 0.0;
+    }
+
+    const max_tokens = @min(tokens.len, dim);
+    i = 0;
+    while (i < max_tokens) : (i += 1) {
+        const token_id = tokens[i];
+        const vocab_f: f32 = @floatFromInt(vocab_size);
+        const token_f: f32 = @floatFromInt(token_id);
+        const normalized = std.math.clamp(token_f / vocab_f, 0.0, 1.0);
+
+        if (i < embedding.data.len) {
+            embedding.data[i] = normalized;
+        }
+        if (i + dim < embedding.data.len) {
+            embedding.data[i + dim] = normalized * 0.5;
+        }
+    }
+}
+
+fn validateModel(allocator: std.mem.Allocator, rsf: *RSF, mgt: *MGT, config: *const Config) !ValidationMetrics {
+    const n_samples = @max(config.num_validation_samples, 1);
+
+    var predictions = try allocator.alloc(f32, n_samples);
+    defer allocator.free(predictions);
+
+    var targets = try allocator.alloc(f32, n_samples);
+    defer allocator.free(targets);
+
+    const tensor_dim = config.embedding_dim * 2;
+    var input = try Tensor.init(allocator, &.{ 1, tensor_dim });
+    defer input.deinit();
+
+    var prng = PRNG.init(MainConfig.PRNG_SEED_VALIDATION);
+    const dim = config.embedding_dim;
+    
+    var synthetic_tokens = try allocator.alloc(u32, dim);
+    defer allocator.free(synthetic_tokens);
+
+    var i: usize = 0;
+    while (i < n_samples) : (i += 1) {
+        var ti: usize = 0;
+        while (ti < dim) : (ti += 1) {
+            synthetic_tokens[ti] = @as(u32, @intCast(prng.next() % mgt.vocabSize()));
+        }
+
+        try createEmbeddingInPlace(&input, synthetic_tokens, mgt.vocabSize(), dim);
+        try rsf.forward(&input);
+
+        var sum: f64 = 0.0;
+        for (input.data) |val| {
+            if (!std.math.isNan(val) and !std.math.isInf(val)) {
+                sum += @as(f64, val);
+            }
+        }
+        predictions[i] = @floatCast(sum / @as(f64, @floatFromInt(@max(input.data.len, 1))));
+
+        const next_token = synthetic_tokens[0];
+        const token_f: f32 = @floatFromInt(next_token);
+        const vocab_f: f32 = @floatFromInt(mgt.vocabSize());
+        targets[i] = token_f / vocab_f;
+    }
+
+    var sum_pred: f64 = 0.0;
+    var sum_target: f64 = 0.0;
+    for (predictions) |p| sum_pred += @as(f64, p);
+    for (targets) |t| sum_target += @as(f64, t);
+
+    const n_f64 = @as(f64, @floatFromInt(n_samples));
+    const mean_pred: f32 = @floatCast(sum_pred / n_f64);
+    const mean_target: f32 = @floatCast(sum_target / n_f64);
+
+    var mse: f64 = 0.0;
+    var mae: f64 = 0.0;
+    var ss_res: f64 = 0.0;
+    var ss_tot: f64 = 0.0;
+
+    i = 0;
+    while (i < n_samples) : (i += 1) {
+        const pred_f64 = @as(f64, predictions[i]);
+        const target_f64 = @as(f64, targets[i]);
+        const diff = pred_f64 - target_f64;
+        mse += diff * diff;
+        mae += std.math.fabs(diff);
+        ss_res += diff * diff;
+        const target_diff = target_f64 - @as(f64, mean_target);
+        ss_tot += target_diff * target_diff;
+    }
+
+    mse /= n_f64;
+    mae /= n_f64;
+
+    const rmse = std.math.sqrt(mse);
+    const r_squared = if (ss_tot > MainConfig.R_SQUARED_EPSILON) 1.0 - (ss_res / ss_tot) else 0.0;
+
+    const std_err = rmse / std.math.sqrt(n_f64);
+    const margin = MainConfig.CONFIDENCE_Z_SCORE * std_err;
+
+    return ValidationMetrics{
+        .mse = @floatCast(mse),
+        .rmse = @floatCast(rmse),
+        .mae = @floatCast(mae),
+        .r_squared = @floatCast(r_squared),
+        .mean_prediction = mean_pred,
+        .mean_target = mean_target,
+        .confidence_interval_lower = @floatCast(mse - margin),
+        .confidence_interval_upper = @floatCast(mse + margin),
+        .num_samples = n_samples,
+    };
+}
+
+fn printValidationMetrics(writer: anytype, metrics: *const ValidationMetrics) !void {
+    try writer.print("Validation Metrics (n={d}):\n", .{metrics.num_samples});
+    try writer.print("  MSE: {d:.8}\n", .{metrics.mse});
+    try writer.print("  RMSE: {d:.8}\n", .{metrics.rmse});
+    try writer.print("  MAE: {d:.8}\n", .{metrics.mae});
+    try writer.print("  R2 Score: {d:.6}\n", .{metrics.r_squared});
+    try writer.print("  Mean Prediction: {d:.6}\n", .{metrics.mean_prediction});
+    try writer.print("  Mean Target: {d:.6}\n", .{metrics.mean_target});
+    try writer.print("  95% CI: [{d:.8}, {d:.8}]\n", .{ metrics.confidence_interval_lower, metrics.confidence_interval_upper });
+}
+
+fn saveRSF(rsf: *const RSF, path: []const u8) !void {
+    const file = try std.fs.cwd().createFile(path, .{});
+    defer file.close();
+
+    var buf_writer = std.io.bufferedWriter(file.writer());
+    const writer = buf_writer.writer();
+
+    try writer.writeInt(u32, MainConfig.FILE_MAGIC_RSF, .Little);
+    try writer.writeInt(u32, MainConfig.FILE_VERSION, .Little);
+    try writer.writeInt(u64, @as(u64, @intCast(rsf.num_layers)), .Little);
+    try writer.writeInt(u64, @as(u64, @intCast(rsf.dim)), .Little);
+
+    var l: usize = 0;
+    while (l < rsf.num_layers) : (l += 1) {
+        const layer = &rsf.layers[l];
+        try layer.s_weight.save(writer);
+        try layer.t_weight.save(writer);
+        try layer.s_bias.save(writer);
+        try layer.t_bias.save(writer);
+    }
+    
+    try buf_writer.flush();
+}
+
+fn saveMGT(mgt: *const MGT, path: []const u8) !void {
+    const file = try std.fs.cwd().createFile(path, .{});
+    defer file.close();
+
+    var buf_writer = std.io.bufferedWriter(file.writer());
+    const writer = buf_writer.writer();
+
+    try writer.writeInt(u32, MainConfig.FILE_MAGIC_MGT, .Little);
+    try writer.writeInt(u32, MainConfig.FILE_VERSION, .Little);
+
+    const vocab_size = mgt.vocabSize();
+    if (vocab_size > MainConfig.MAX_VOCAB_SIZE) return error.VocabTooLarge;
+    try writer.writeInt(u32, @as(u32, @intCast(vocab_size)), .Little);
+
+    const VocabEntry = struct { key: []const u8, val: u32 };
+
+    var sorted_entries = std.ArrayList(VocabEntry).init(mgt.allocator);
+    defer sorted_entries.deinit();
+
+    var it = mgt.token_to_id.iterator();
+    while (it.next()) |entry| {
+        try sorted_entries.append(.{ .key = entry.key_ptr.*, .val = entry.value_ptr.* });
+    }
+
+    const SortContext = struct {
+        fn lessThan(_: void, a: VocabEntry, b: VocabEntry) bool {
+            return a.val < b.val;
+        }
+    };
+    std.mem.sort(VocabEntry, sorted_entries.items, {}, SortContext.lessThan);
+
+    for (sorted_entries.items) |entry| {
+        const token = entry.key;
+        const id = entry.val;
+        if (token.len > MainConfig.MAX_TOKEN_LENGTH) return error.TokenTooLong;
+        try writer.writeInt(u32, @as(u32, @intCast(token.len)), .Little);
+        try writer.writeAll(token);
+        try writer.writeInt(u32, id, .Little);
+    }
+
+    try buf_writer.flush();
+}
+
+const Projection = struct {
+    weights: Tensor,
+    bias: Tensor,
+    hidden_dim: usize,
+    vocab_size: usize,
+    allocator: std.mem.Allocator,
+
+    pub fn init(alloc: std.mem.Allocator, hidden_dim: usize, vocab_sz: usize) !Projection {
+        const fan_in = @as(f32, @floatFromInt(hidden_dim));
+        const fan_out = @as(f32, @floatFromInt(vocab_sz));
+        const xavier_std = std.math.sqrt(2.0 / (fan_in + fan_out));
+
+        var weights = try Tensor.randomUniform(alloc, &.{ hidden_dim, vocab_sz }, -xavier_std, xavier_std, 12345);
+        errdefer weights.deinit();
+
+        var bias = try Tensor.zeros(alloc, &.{vocab_sz});
+        errdefer bias.deinit();
+
+        return Projection{
+            .weights = weights,
+            .bias = bias,
+            .hidden_dim = hidden_dim,
+            .vocab_size = vocab_sz,
+            .allocator = alloc,
+        };
+    }
+
+    pub fn deinit(self: *Projection) void {
+        self.weights.deinit();
+        self.bias.deinit();
+    }
+
+    pub fn forward(self: *const Projection, hidden: *const Tensor, output: []f32) void {
+        const h_dim = @min(hidden.data.len, self.hidden_dim);
+        var v: usize = 0;
+        while (v < output.len) : (v += 1) {
+            var sum: f32 = self.bias.data[v];
+            var h: usize = 0;
+            while (h < h_dim) : (h += 1) {
+                const w_idx = h * self.vocab_size + v;
+                if (w_idx < self.weights.data.len) {
+                    sum += hidden.data[h] * self.weights.data[w_idx];
+                }
+            }
+            output[v] = sum;
+        }
+    }
+
+    pub fn save(self: *const Projection, path: []const u8) !void {
+        const file = try std.fs.cwd().createFile(path, .{});
+        defer file.close();
+        
+        var buf_writer = std.io.bufferedWriter(file.writer());
+        const writer = buf_writer.writer();
+
+        try writer.writeInt(u32, MainConfig.FILE_MAGIC_PROJ, .Little);
+        try writer.writeInt(u32, MainConfig.FILE_VERSION, .Little);
+        try writer.writeInt(u64, @as(u64, @intCast(self.hidden_dim)), .Little);
+        try writer.writeInt(u64, @as(u64, @intCast(self.vocab_size)), .Little);
+
+        for (self.weights.data) |w| {
+            try writer.writeInt(f32, w, .Little);
+        }
+        for (self.bias.data) |b| {
+            try writer.writeInt(f32, b, .Little);
+        }
+        
+        try buf_writer.flush();
+    }
+
+    pub fn load(alloc: std.mem.Allocator, path: []const u8) !Projection {
+        const file = std.fs.cwd().openFile(path, .{}) catch return error.FileNotFound;
+        defer file.close();
+        
+        var buf_reader = std.io.bufferedReader(file.reader());
+        const reader = buf_reader.reader();
+
+        const magic = try reader.readInt(u32, .Little);
+        if (magic != MainConfig.FILE_MAGIC_PROJ) return error.InvalidFormat;
+        _ = try reader.readInt(u32, .Little);
+
+        const hidden_dim = @as(usize, @intCast(try reader.readInt(u64, .Little)));
+        const vocab_sz = @as(usize, @intCast(try reader.readInt(u64, .Little)));
+
+        const w_size = hidden_dim * vocab_sz;
+        var weights = try Tensor.init(alloc, &.{ hidden_dim, vocab_sz });
+        errdefer weights.deinit();
+
+        var wi: usize = 0;
+        while (wi < w_size) : (wi += 1) {
+            weights.data[wi] = try reader.readFloat(f32, .Little);
+        }
+
+        var bias = try Tensor.init(alloc, &.{vocab_sz});
+        errdefer bias.deinit();
+
+        var bi: usize = 0;
+        while (bi < vocab_sz) : (bi += 1) {
+            bias.data[bi] = try reader.readFloat(f32, .Little);
+        }
+
+        return Projection{
+            .weights = weights,
+            .bias = bias,
+            .hidden_dim = hidden_dim,
+            .vocab_size = vocab_sz,
+            .allocator = alloc,
+        };
+    }
+};
+
+fn loadRSFWeights(rsf: *RSF, path: []const u8) !void {
+    const file = std.fs.cwd().openFile(path, .{}) catch return error.FileNotFound;
+    defer file.close();
+    
+    var buf_reader = std.io.bufferedReader(file.reader());
+    const reader = buf_reader.reader();
+
+    const magic = try reader.readInt(u32, .Little);
+    if (magic != MainConfig.FILE_MAGIC_RSF) return error.InvalidFormat;
+    _ = try reader.readInt(u32, .Little);
+
+    const num_layers = @as(usize, @intCast(try reader.readInt(u64, .Little)));
+    const dim = @as(usize, @intCast(try reader.readInt(u64, .Little)));
+
+    if (num_layers != rsf.num_layers or dim != rsf.dim) return error.DimensionMismatch;
+
+    var l: usize = 0;
+    while (l < num_layers) : (l += 1) {
+        const layer = &rsf.layers[l];
+        var wi: usize = 0;
+        while (wi < layer.s_weight.data.len) : (wi += 1) {
+            layer.s_weight.data[wi] = try reader.readFloat(f32, .Little);
+        }
+        wi = 0;
+        while (wi < layer.t_weight.data.len) : (wi += 1) {
+            layer.t_weight.data[wi] = try reader.readFloat(f32, .Little);
+        }
+        wi = 0;
+        while (wi < layer.s_bias.data.len) : (wi += 1) {
+            layer.s_bias.data[wi] = try reader.readFloat(f32, .Little);
+        }
+        wi = 0;
+        while (wi < layer.t_bias.data.len) : (wi += 1) {
+            layer.t_bias.data[wi] = try reader.readFloat(f32, .Little);
+        }
+    }
+}
+
+fn sampleTopK(logits: []f32, k: usize, prng: *PRNG) u32 {
+    if (logits.len == 0) return 0;
+    if (k >= logits.len) k = logits.len;
+    
+    var indices = std.ArrayList(usize).init(std.heap.page_allocator);
+    defer indices.deinit();
+    
+    indices.resize(logits.len) catch unreachable;
+    for (0..logits.len) |i| {
+        indices.items[i] = i;
+    }
+
+    const SortContext = struct {
+        logits: []const f32,
+        fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+            return ctx.logits[a] > ctx.logits[b];
+        }
+    };
+    
+    std.sort.sort(usize, indices.items, SortContext{ .logits = logits }, SortContext.lessThan);
+    
+    const top_k_indices = indices.items[0..k];
+    
+    var top_k_logits = try std.heap.page_allocator.alloc(f32, k);
+    defer std.heap.page_allocator.free(top_k_logits);
+    
+    var max_logit: f32 = logits[top_k_indices[0]];
+    var i: usize = 0;
+    while (i < k) : (i += 1) {
+        if (logits[top_k_indices[i]] > max_logit) {
+            max_logit = logits[top_k_indices[i]];
+        }
+    }
+    
+    var sum_exp: f64 = 0.0;
+    i = 0;
+    while (i < k) : (i += 1) {
+        const val = std.math.exp(@as(f64, logits[top_k_indices[i]] - max_logit));
+        top_k_logits[i] = @floatCast(val);
+        sum_exp += val;
+    }
+    
+    i = 0;
+    while (i < k) : (i += 1) {
+        top_k_logits[i] /= @floatCast(sum_exp);
+    }
+    
+    var r = @as(f64, @floatFromInt(prng.next())) / @as(f64, @floatFromInt(std.math.maxInt(u64)));
+    var cumulative: f64 = 0.0;
+    
+    i = 0;
+    while (i < k - 1) : (i += 1) {
+        cumulative += @as(f64, top_k_logits[i]);
+        if (r < cumulative) {
+            return @intCast(top_k_indices[i]);
+        }
+    }
+    
+    return @intCast(top_k_indices[k - 1]);
+}
+
+fn generateText(allocator: std.mem.Allocator, rsf: *RSF, proj: *const Projection, mgt: *MGT, prompt_tokens: []const u32, max_len: usize, config: *const Config) ![]u8 {
+    const dim = config.embedding_dim;
+    const tensor_dim = dim * 2;
+
+    var input = try Tensor.init(allocator, &.{ 1, tensor_dim });
+    defer input.deinit();
+
+    var generated = std.ArrayList(u32).init(allocator);
+    defer generated.deinit();
+
+    try generated.appendSlice(prompt_tokens);
+
+    var logits = try allocator.alloc(f32, proj.vocab_size);
+    defer allocator.free(logits);
+    
+    var prng = PRNG.init(MainConfig.PRNG_SEED_SYNTHETIC);
+
+    var step: usize = 0;
+    while (step < max_len) : (step += 1) {
+        const context_start = if (generated.items.len > dim) generated.items.len - dim else 0;
+        const context = generated.items[context_start..];
+        try createEmbeddingInPlace(&input, context, mgt.vocabSize(), dim);
+        try rsf.forward(&input);
+
+        proj.forward(&input, logits);
+        
+        const next_token = sampleTopK(logits, config.top_k, &prng);
+
+        try generated.append(next_token);
+    }
+
+    var output = std.ArrayList(u8).init(allocator);
+    errdefer output.deinit();
+
+    try mgt.decode(generated.items, &output);
+    return output.toOwnedSlice();
+}
+
+fn runInteractiveREPL(allocator: std.mem.Allocator, mgt: *MGT, _: *SSI, _: *Ranker, config: *const Config) !void {
+    const stdout_file = std.io.getStdOut();
+    const stdout = stdout_file.writer();
+    const stdin = std.io.getStdIn().reader();
+
+    const dim = config.embedding_dim;
+    const layers = config.rsf_layers;
+    const vocab_size = mgt.vocabSize();
+
+    var rsf = RSF.init(allocator, dim, layers) catch |err| {
+        try stdout.print("Failed to initialize RSF: {any}\n", .{err});
+        return err;
+    };
+    defer rsf.deinit();
+
+    var proj = Projection.init(allocator, dim * 2, vocab_size) catch |err| {
+        try stdout.print("Failed to initialize projection: {any}\n", .{err});
+        return err;
+    };
+    defer proj.deinit();
+
+    const rsf_path = try std.fmt.allocPrint(allocator, "{s}/rsf_trained.bin", .{config.models_dir});
+    defer allocator.free(rsf_path);
+    const proj_path = try std.fmt.allocPrint(allocator, "{s}/projection.bin", .{config.models_dir});
+    defer allocator.free(proj_path);
+
+    var model_loaded = false;
+    if (loadRSFWeights(&rsf, rsf_path)) {
+        if (Projection.load(allocator, proj_path)) |loaded_proj| {
+            proj.deinit();
+            proj = loaded_proj;
+            model_loaded = true;
+            try stdout.writeAll("Trained model loaded. Using generative mode.\n");
+        } else |_| {
+            try stdout.writeAll("WARNING: No projection weights found. Using random init.\n");
+        }
+    } else |_| {
+        try stdout.writeAll("WARNING: No trained RSF model found. Using random init.\n");
+    }
+
+    try stdout.print("Model: dim={d}, layers={d}, vocab={d}\n", .{ dim, layers, vocab_size });
+    try stdout.writeAll("READY\n");
+
+    var line_buf = try allocator.alloc(u8, MainConfig.REPL_LINE_BUFFER_SIZE);
+    defer allocator.free(line_buf);
+
+    while (true) {
+        try stdout.print("> ", .{});
+        try stdout.flush();
+
+        const line = stdin.readUntilDelimiterOrEof(line_buf, '\n') catch |err| {
+            try stdout.print("Input error: {any}.\n", .{err});
+            continue;
+        };
+
+        if (line == null) break;
+
+        const input = std.mem.trim(u8, line.?, " \t\r\n");
+        if (input.len == 0) continue;
+
+        if (std.mem.eql(u8, input, "exit") or std.mem.eql(u8, input, "quit")) {
+            try stdout.writeAll("Goodbye.\n");
+            break;
+        }
+
+        if (std.mem.eql(u8, input, "help")) {
+            try stdout.writeAll(
+                \\Commands:
+                \\  help   - Show this help
+                \\  status - Show system status
+                \\  exit   - Exit the program
+                \\  <text> - Generate text based on input
+                \\
+            );
+            continue;
+        }
+
+        if (std.mem.eql(u8, input, "status")) {
+            try stdout.print("Model: dim={d}, layers={d}, vocab={d} | Loaded: {s}\n", .{
+                dim,
+                layers,
+                vocab_size,
+                if (model_loaded) "yes" else "no",
+            });
+            continue;
+        }
+
+        var query_tokens = std.ArrayList(u32).init(allocator);
+        defer query_tokens.deinit();
+
+        mgt.encode(input, &query_tokens) catch |err| {
+            try stdout.print("Tokenization error: {any}\n", .{err});
+            continue;
+        };
+
+        if (query_tokens.items.len == 0) {
+            try stdout.writeAll("Empty query after tokenization.\n");
+            continue;
+        }
+
+        const response = generateText(allocator, &rsf, &proj, mgt, query_tokens.items, config.sequence_length, config) catch |err| {
+            try stdout.print("Generation error: {any}\n", .{err});
+            continue;
+        };
+        defer allocator.free(response);
+
+        try stdout.print("{s}\n", .{response});
+    }
+}
+
+
